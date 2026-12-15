@@ -1671,6 +1671,162 @@ class Controls(AnimationControlsMixin, QtWidgets.QWidget):
         self.halo_checkbox.toggled.connect(toggle_halo)
         self.halo_color_dropdown.currentIndexChanged.connect(update_halo)
 
+        # --- Hatching ---
+        # If hatching was already set up via the API, reflect that here -
+        # also its settings while it is switched off, so that ticking the
+        # checkbox brings back what was there
+        hatch_pass = getattr(self.viewer, "_hatching_pass", None)
+        hatch_on = hatch_pass is not None and hatch_pass.enabled
+        hatch_set = hatch_pass is not None
+
+        self.hatching_section = self.add_effect_section(
+            "Hatching",
+            "Redraw the shading of objects with lines or dots that get denser "
+            "the darker the surface, like a pen-and-ink drawing. Keeps the "
+            "shape of large, pale meshes readable in print, even in black "
+            "and white.",
+            checked=hatch_on,
+        )
+        self.hatching_checkbox = self.hatching_section.checkbox
+
+        hatch_styles = [("Lines", "lines"), ("Dots", "dots")]
+        hatch_tones = [("Image brightness", "image"), ("Fixed light", "light")]
+        # `None` keeps the objects' own colors
+        hatch_fills = [("Object colors", None), ("White", "#ffffff")]
+        fill_index = 0
+        if hatch_set and hatch_pass.fill is not None:
+            # N.B. with alpha: a see-through white is not "White"
+            if hatch_pass.fill.hexa == "#ffffffff":
+                fill_index = 1
+            else:
+                # A fill set via the API gets an entry of its own, so that
+                # touching another control does not replace it
+                hatch_fills.append(("Custom", hatch_pass.fill.hexa))
+                fill_index = 2
+
+        def selected(items, dropdown):
+            return items[dropdown.currentIndex()][1]
+
+        layout = self.hatching_section.content_layout
+        self.hatching_style_dropdown = self.create_effect_dropdown(
+            "Style",
+            [name for name, _ in hatch_styles],
+            [v for _, v in hatch_styles].index(hatch_pass.style) if hatch_set else 0,
+            layout,
+        )
+        self.hatching_tone_dropdown = self.create_effect_dropdown(
+            "Tone",
+            [name for name, _ in hatch_tones],
+            [v for _, v in hatch_tones].index(hatch_pass.tone) if hatch_set else 0,
+            layout,
+        )
+        self.hatching_fill_dropdown = self.create_effect_dropdown(
+            "Fill", [name for name, _ in hatch_fills], fill_index, layout
+        )
+
+        def hatching_kwargs():
+            def value(slider):
+                return slider.value() * slider._step
+
+            # There is no control for the ink color, only for its opacity:
+            # keep whatever color was set via the API
+            current = self.viewer._hatching_pass
+            rgb = current.color.rgb if current else (0.0, 0.0, 0.0)
+            return dict(
+                style=selected(hatch_styles, self.hatching_style_dropdown),
+                tone=selected(hatch_tones, self.hatching_tone_dropdown),
+                fill=selected(hatch_fills, self.hatching_fill_dropdown),
+                color=(*rgb, value(self.hatching_opacity_slider)),
+                spacing=value(self.hatching_spacing_slider),
+                angle=value(self.hatching_angle_slider),
+                density=value(self.hatching_density_slider),
+            )
+
+        def sync_angle_enabled():
+            # Dots have no direction
+            self.hatching_angle_slider.setEnabled(
+                self.hatching_checkbox.isChecked()
+                and selected(hatch_styles, self.hatching_style_dropdown) == "lines"
+            )
+
+        def update_hatching(*args):
+            sync_angle_enabled()
+            if not self.hatching_checkbox.isChecked():
+                return
+            self.viewer.set_hatching(**hatching_kwargs())
+
+        self.hatching_opacity_slider = self.create_effect_slider(
+            "Opacity",
+            min=0.05,
+            max=1.0,
+            step=0.05,
+            value=hatch_pass.color.a if hatch_set else 1.0,
+            parent_layout=self.hatching_section.content_layout,
+            callback=lambda v: update_hatching(),
+        )
+        self.hatching_spacing_slider = self.create_effect_slider(
+            "Spacing",
+            min=2,
+            # Wide enough for whatever was set via the API, so that its value
+            # survives touching another control
+            max=max(32, hatch_pass.spacing if hatch_set else 0),
+            # Fine steps, so that values set via the API survive touching
+            # another control without being rounded off
+            step=0.1,
+            value=hatch_pass.spacing if hatch_set else 6,
+            parent_layout=self.hatching_section.content_layout,
+            callback=lambda v: update_hatching(),
+        )
+        self.hatching_angle_slider = self.create_effect_slider(
+            "Angle",
+            min=0,
+            max=180,
+            step=1,
+            value=hatch_pass.angle % 180 if hatch_set else 45,
+            parent_layout=self.hatching_section.content_layout,
+            callback=lambda v: update_hatching(),
+        )
+        self.hatching_density_slider = self.create_effect_slider(
+            "Density",
+            min=0.0,
+            max=max(3.0, hatch_pass.density if hatch_set else 0),
+            step=0.05,
+            value=hatch_pass.density if hatch_set else 1.0,
+            parent_layout=self.hatching_section.content_layout,
+            callback=lambda v: update_hatching(),
+        )
+
+        hatching_widgets = (
+            self.hatching_style_dropdown,
+            self.hatching_tone_dropdown,
+            self.hatching_fill_dropdown,
+            self.hatching_opacity_slider,
+            self.hatching_spacing_slider,
+            self.hatching_angle_slider,
+            self.hatching_density_slider,
+        )
+
+        def toggle_hatching(checked):
+            if checked:
+                self.viewer.set_hatching(**hatching_kwargs())
+            else:
+                self.viewer.set_hatching(False)
+            for widget in hatching_widgets:
+                widget.setEnabled(checked)
+            sync_angle_enabled()  # depends on the style, too
+
+        for widget in hatching_widgets:
+            widget.setEnabled(hatch_on)
+        sync_angle_enabled()
+
+        self.hatching_checkbox.toggled.connect(toggle_hatching)
+        for dropdown in (
+            self.hatching_style_dropdown,
+            self.hatching_tone_dropdown,
+            self.hatching_fill_dropdown,
+        ):
+            dropdown.currentIndexChanged.connect(update_hatching)
+
         # --- Silhouette ---
         # If silhouette was already enabled via the API, reflect that here
         sil_power = 0.0
@@ -2210,6 +2366,7 @@ class Controls(AnimationControlsMixin, QtWidgets.QWidget):
                 self.ao_section,
                 self.outline_section,
                 self.halo_section,
+                self.hatching_section,
                 self.silhouette_section,
                 self.subsurface_section,
                 self.matcap_section,
@@ -3588,6 +3745,21 @@ class Controls(AnimationControlsMixin, QtWidgets.QWidget):
 
         parent_layout.addLayout(layout)
         return slide
+
+    def create_effect_dropdown(self, name, items, index, parent_layout):
+        """Generate a labelled dropdown for a viewer-level (effect) property.
+
+        `items` are the names to show and `index` the one to select. Connect
+        to the returned QComboBox's `currentIndexChanged` to react to it.
+        """
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(QtWidgets.QLabel(name))
+        dropdown = QtWidgets.QComboBox()
+        dropdown.addItems(items)
+        dropdown.setCurrentIndex(index)
+        row.addWidget(dropdown)
+        parent_layout.addLayout(row)
+        return dropdown
 
     def create_effect_slider(
         self, name, min, max, step, value, parent_layout, callback

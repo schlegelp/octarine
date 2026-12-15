@@ -14,6 +14,11 @@ on the Github repository.
   makes pale objects readable on a white background, e.g. in figures for print. With
   `color="auto"` each object gets a halo in a darker shade of its own color
   (see [Halos](effects.md#halos))
+- new [`Viewer.set_hatching`][octarine.Viewer.set_hatching] method (also available as
+  `add_effect("hatching")` and in the control panel): redraws the shading of objects with lines
+  (hatching) or dots (stippling) that get denser the darker the surface, like a pen-and-ink
+  drawing. Keeps the shape of large, pale meshes readable in print; with `fill="white"` it
+  gives a drawing in black ink only (see [Hatching and stippling](effects.md#hatching-and-stippling))
 
 #### Changes
 - `add_effect` now switches an existing effect back on when it is called with new parameters,

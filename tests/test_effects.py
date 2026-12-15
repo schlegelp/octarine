@@ -1,4 +1,4 @@
-"""Tests for the environment (IBL), tone mapping, outline, halo and matcap effects."""
+"""Tests for the environment (IBL), tone mapping, outline, halo, hatching and matcap effects."""
 
 import os
 import pytest
@@ -14,6 +14,7 @@ from octarine.shaders import (
     MATCAP_PRESETS,
     TONEMAP_MODES,
     HaloPass,
+    HatchingPass,
     MatcapMeshMaterial,
     OutlinePass,
     ToneMappingPass,
@@ -306,11 +307,13 @@ def test_effects_survive_cycling(scene_viewer):
         scene_viewer.set_matcap("gold")
         scene_viewer.set_outline()
         scene_viewer.set_halo()
+        scene_viewer.set_hatching()
         scene_viewer.set_tonemapping()
         scene_viewer.set_environment(None)
         scene_viewer.set_matcap(None)
         scene_viewer.set_outline(False)
         scene_viewer.set_halo(False)
+        scene_viewer.set_hatching(False)
         scene_viewer.set_tonemapping(None)
 
     assert type(scene_viewer.objects["sphere"][0].material) is gfx.MeshPhongMaterial
@@ -318,6 +321,7 @@ def test_effects_survive_cycling(scene_viewer):
     names = [type(p).__name__ for p in scene_viewer.renderer.effect_passes]
     assert names.count("OutlinePass") == 1
     assert names.count("HaloPass") == 1
+    assert names.count("HatchingPass") == 1
     assert "ToneMappingPass" not in names
 
 
@@ -491,29 +495,35 @@ def test_outline_errors(viewer):
 # --- Halo -------------------------------------------------------------------
 
 
-def _object_mask(viewer, erode=2):
+def _erode(mask, n):
+    """Shrink a boolean mask by `n` pixels."""
+    for _ in range(n):
+        mask = (
+            mask
+            & np.roll(mask, 1, 0)
+            & np.roll(mask, -1, 0)
+            & np.roll(mask, 1, 1)
+            & np.roll(mask, -1, 1)
+        )
+    return mask
+
+
+def _object_mask(viewer, erode=2, **screenshot_kwargs):
     """Pixels covered by an object, minus a margin along their edges.
 
     Taken from the alpha channel of a transparent screenshot, which is 0
     wherever there is only background. The margin keeps anti-aliased edge
     pixels out, which a halo next to them legitimately bleeds into.
+    `screenshot_kwargs` go to `Viewer.screenshot`.
 
     """
     halo = viewer._halo_pass
     if halo is not None:
         halo.enabled = False
-    alpha = np.asarray(viewer.screenshot(filename=None, alpha=True))[..., 3] == 255
+    image = viewer.screenshot(filename=None, alpha=True, **screenshot_kwargs)
     if halo is not None:
         halo.enabled = True
-    for _ in range(erode):
-        alpha = (
-            alpha
-            & np.roll(alpha, 1, 0)
-            & np.roll(alpha, -1, 0)
-            & np.roll(alpha, 1, 1)
-            & np.roll(alpha, -1, 1)
-        )
-    return alpha
+    return _erode(np.asarray(image)[..., 3] == 255, erode)
 
 
 @pytest.fixture()
@@ -686,6 +696,179 @@ def test_halo_errors(viewer):
     # Thicker than the shader's search radius is capped, with a warning
     with pytest.warns(UserWarning, match="capped"):
         assert HaloPass(viewer.camera, thickness=100).thickness == 16
+
+
+# --- Hatching ---------------------------------------------------------------
+
+
+# Patterns are measured in pixels, so these tests want the frame at exactly
+# the size it is drawn at
+ONE_SAMPLE = dict(pixel_ratio=1, supersample=1)
+
+
+def _shot1(viewer, alpha=False):
+    """A screenshot at one sample per output pixel, as uint8."""
+    return np.asarray(viewer.screenshot(filename=None, alpha=alpha, **ONE_SAMPLE))
+
+
+def _mask1(viewer, erode=2):
+    """`_object_mask` at one sample per output pixel, to go with `_shot1`."""
+    return _object_mask(viewer, erode=erode, **ONE_SAMPLE)
+
+
+def _darkness(image):
+    """Per-pixel darkness, from 0 (white) to 255 (black)."""
+    return 255 - image[..., :3].astype(float).mean(-1)
+
+
+def _ink(image, mask):
+    """Mean darkness (0-1) of the pixels in `mask`."""
+    return _darkness(image)[mask].mean() / 255
+
+
+def _period(profile):
+    """The dominant period (in pixels) of a 1D signal."""
+    power = np.abs(np.fft.rfft(profile - profile.mean())) ** 2
+    k = np.argmax(power[2:]) + 2  # skip the constant and the slowest wave
+    return len(profile) / k
+
+
+def test_set_hatching(sphere_viewer):
+    covered = _mask1(sphere_viewer, erode=0)
+    mask = _erode(covered, 2)
+    before = _shot1(sphere_viewer)
+    sphere_viewer.set_hatching()
+    assert sphere_viewer._hatching_pass.enabled
+    after = _shot1(sphere_viewer)
+
+    # Ink on the object ...
+    assert _ink(after, mask) > _ink(before, mask) + 0.02
+    # ... and nothing on the background (beyond anti-aliased edge pixels)
+    outside = _erode(~covered, 2)
+    assert np.array_equal(after[outside], before[outside])
+
+    sphere_viewer.set_hatching(False)
+    assert not sphere_viewer._hatching_pass.enabled
+    assert np.array_equal(_shot1(sphere_viewer), before)
+
+
+def test_hatching_keeps_alpha(sphere_viewer):
+    """On a transparent screenshot, coverage must not change."""
+    before = _shot1(sphere_viewer, alpha=True)[..., 3]
+    sphere_viewer.set_hatching(fill="white")
+    after = _shot1(sphere_viewer, alpha=True)[..., 3]
+    assert np.array_equal(before, after)
+
+
+@pytest.mark.parametrize("style", ["lines", "dots"])
+def test_hatching_density(sphere_viewer, style):
+    """More density, more ink; none at all for a density of 0."""
+    mask = _mask1(sphere_viewer)
+    before = _shot1(sphere_viewer)
+    ink = []
+    for density in (0, 1, 2):
+        sphere_viewer.set_hatching(style=style, density=density)
+        ink.append(_ink(_shot1(sphere_viewer), mask))
+    assert ink[0] == pytest.approx(_ink(before, mask), abs=1e-3)
+    assert ink[0] < ink[1] - 0.02 < ink[2] - 0.04
+
+
+def test_hatching_styles_differ(sphere_viewer):
+    sphere_viewer.set_hatching(style="lines")
+    lines = _shot1(sphere_viewer)
+    sphere_viewer.set_hatching(style="dots")
+    dots = _shot1(sphere_viewer)
+    assert np.abs(lines.astype(int) - dots.astype(int)).mean() > 1
+
+
+@pytest.mark.parametrize("spacing", [6, 10])
+def test_hatching_spacing(sphere_viewer, spacing):
+    """Vertical lines must repeat every `spacing` pixels across the image."""
+    mask = _mask1(sphere_viewer)
+    sphere_viewer.set_hatching(spacing=spacing, angle=90, fill="white", density=2)
+    ink = _darkness(_shot1(sphere_viewer))
+    rows, cols = np.nonzero(mask)
+    # The middle of the sphere, where every column is on the object
+    r0, r1 = np.percentile(rows, [35, 65]).astype(int)
+    c0, c1 = np.percentile(cols, [10, 90]).astype(int)
+    assert _period(ink[r0:r1, c0:c1].mean(0)) == pytest.approx(spacing, abs=0.6)
+
+
+def test_hatching_angle(viewer):
+    """Horizontal lines vary from row to row, not from column to column."""
+    # A flat face seen head-on, lit evenly by the fixed light: one set of
+    # lines of the same width everywhere, no cross-hatching
+    viewer.set_bgcolor("w")
+    viewer.add_mesh(tm.creation.box((2, 2, 0.1)), color="w")
+    viewer.set_view("XY")
+    rows, cols = np.nonzero(_mask1(viewer, erode=4))
+
+    def strength(angle, axis):
+        viewer.set_hatching(angle=angle, tone="light", density=2, fill="white")
+        ink = _darkness(_shot1(viewer))
+        patch = ink[rows.min() : rows.max(), cols.min() : cols.max()]
+        assert patch.mean() > 20  # there are lines at all
+        return patch.mean(axis).std()
+
+    # axis=1: averaged along each row, i.e. a profile down the rows. Lines
+    # along the rows make it go up and down; across them it is flat.
+    assert strength(0, axis=1) > 10 * strength(0, axis=0)
+    assert strength(90, axis=0) > 10 * strength(90, axis=1)
+
+
+def test_hatching_tone(sphere_viewer):
+    """"light" ignores the objects' colors; "image" does not."""
+    mask = _mask1(sphere_viewer)
+    sphere = sphere_viewer.objects[list(sphere_viewer.objects)[0]][0]
+
+    def shot(color, tone):
+        sphere.material.color = color
+        sphere_viewer.set_hatching(tone=tone, fill="white")
+        return _shot1(sphere_viewer)
+
+    pale, dark = shot("#ffbb78", "light"), shot("#1f3b73", "light")
+    assert np.abs(pale.astype(int) - dark.astype(int))[mask].mean() < 1
+    pale, dark = shot("#ffbb78", "image"), shot("#1f3b73", "image")
+    assert _ink(dark, mask) > _ink(pale, mask) + 0.1
+
+
+def test_hatching_fill(sphere_viewer):
+    mask = _mask1(sphere_viewer)
+
+    sphere_viewer.set_hatching()
+    obj = _shot1(sphere_viewer)[mask].astype(int)
+    assert np.median(obj[:, 0] - obj[:, 2]) > 30  # still orange
+
+    sphere_viewer.set_hatching(fill="white")
+    obj = _shot1(sphere_viewer)[mask].astype(int)
+    assert np.abs(obj[:, 0] - obj[:, 2]).max() < 3  # ink on white: grey
+    assert obj.max() > 250  # where there is no ink, it is white
+
+
+@pytest.mark.parametrize("camera", ["ortho", "perspective"])
+def test_hatching_cameras(camera):
+    """Both camera types must hatch from the surface orientation.
+
+    (`tone="image"` does not use the camera at all.)
+    """
+    v = oc.Viewer(offscreen=True, size=(200, 200), camera=camera)
+    v.set_bgcolor("w")
+    v.add_mesh(tm.creation.icosphere(subdivisions=3), color="w")
+    v.set_hatching(tone="light", fill="white", density=1.5)
+    image = _shot1(v)[..., :3]
+    assert (image.max(-1) < 64).sum() > 100
+    v.close()
+
+
+def test_hatching_errors(viewer):
+    with pytest.raises(ValueError, match="style"):
+        HatchingPass(viewer.camera, style="waves")
+    with pytest.raises(ValueError, match="tone"):
+        HatchingPass(viewer.camera, tone="dark")
+    with pytest.raises(ValueError, match="spacing"):
+        HatchingPass(viewer.camera, spacing=1)
+    with pytest.raises(ValueError, match="density"):
+        HatchingPass(viewer.camera, density=-1)
 
 
 # --- Matcap -----------------------------------------------------------------
@@ -902,10 +1085,12 @@ def test_effect_pass_order(viewer):
     viewer.set_outline()
     viewer.set_halo()
     viewer.set_ambient_occlusion()
+    viewer.set_hatching()
 
     names = [type(p).__name__ for p in viewer.renderer.effect_passes]
     order = [
         "AmbientOcclusionPass",
+        "HatchingPass",
         "HaloPass",
         "OutlinePass",
         "DepthOfFieldPass",
@@ -939,6 +1124,12 @@ def test_add_effect_route(viewer):
     assert viewer._halo_pass.color == "auto"
     viewer.add_effect("halo", disable=True)
     assert viewer._halo_pass is None
+
+    viewer.add_effect("hatching", style="dots", spacing=8)
+    assert viewer._hatching_pass.style == "dots"
+    assert viewer._hatching_pass.spacing == 8
+    viewer.add_effect("hatching", disable=True)
+    assert viewer._hatching_pass is None
 
 
 # --- GUI --------------------------------------------------------------------
@@ -1034,6 +1225,93 @@ def test_halo_gui_keeps_api_settings(scene_viewer):
     assert halo.depth_threshold == pytest.approx(0.1)
 
 
+def test_hatching_gui(controls, scene_viewer):
+    controls.hatching_checkbox.setChecked(True)
+    hatching = scene_viewer._hatching_pass
+    assert hatching.enabled
+    assert controls.hatching_angle_slider.isEnabled()
+
+    slider = controls.hatching_spacing_slider
+    slider.setValue(round(10 / slider._step))
+    assert hatching.spacing == 10
+
+    slider = controls.hatching_angle_slider
+    slider.setValue(round(30 / slider._step))
+    assert hatching.angle == 30
+
+    slider = controls.hatching_density_slider
+    slider.setValue(round(1.5 / slider._step))
+    assert hatching.density == pytest.approx(1.5)
+
+    slider = controls.hatching_opacity_slider
+    slider.setValue(round(0.5 / slider._step))
+    assert hatching.color.a == pytest.approx(0.5)
+
+    controls.hatching_tone_dropdown.setCurrentIndex(1)
+    assert hatching.tone == "light"
+
+    controls.hatching_fill_dropdown.setCurrentIndex(1)  # white
+    assert hatching.fill.hex == "#ffffff"
+
+    # Dots have no direction
+    controls.hatching_style_dropdown.setCurrentIndex(1)
+    assert hatching.style == "dots"
+    assert not controls.hatching_angle_slider.isEnabled()
+
+    controls.hatching_checkbox.setChecked(False)
+    assert not hatching.enabled
+
+
+def test_hatching_gui_keeps_api_settings(scene_viewer):
+    """Settings the panel cannot show must survive changes made in it."""
+    QtWidgets = pytest.importorskip("PySide6.QtWidgets", exc_type=ImportError)
+    QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+
+    from octarine.controls import Controls
+
+    scene_viewer.set_hatching(color="navy", fill="#fff8e7", spacing=40, density=4)
+    controls = Controls(scene_viewer)
+    assert controls.hatching_fill_dropdown.currentText() == "Custom"
+
+    controls.hatching_tone_dropdown.setCurrentIndex(1)
+    hatching = scene_viewer._hatching_pass
+    assert hatching.tone == "light"
+    assert hatching.color.hex == gfx.Color("navy").hex
+    assert hatching.fill.hex == "#fff8e7"
+    assert hatching.spacing == pytest.approx(40)
+    assert hatching.density == pytest.approx(4)
+
+
+def test_hatching_gui_restores_switched_off_settings(scene_viewer):
+    """Ticking the checkbox must bring back what was set before."""
+    QtWidgets = pytest.importorskip("PySide6.QtWidgets", exc_type=ImportError)
+    QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+
+    from octarine.controls import Controls
+
+    scene_viewer.set_hatching(style="dots", spacing=12.3, angle=47, fill="#fff8")
+    scene_viewer.set_hatching(False)
+    controls = Controls(scene_viewer)
+    assert not controls.hatching_checkbox.isChecked()
+    # A see-through white is not the "White" entry
+    assert controls.hatching_fill_dropdown.currentText() == "Custom"
+
+    controls.hatching_checkbox.setChecked(True)
+    hatching = scene_viewer._hatching_pass
+    assert hatching.style == "dots"
+    assert hatching.spacing == pytest.approx(12.3)
+    assert hatching.angle == 47
+    assert hatching.fill.hexa == "#ffffff88"
+
+
+def test_set_hatching_bad_value_changes_nothing(viewer):
+    viewer.set_hatching(style="lines", color="#000")
+    with pytest.raises(ValueError, match="spacing"):
+        viewer.set_hatching(style="dots", color="red", spacing=1)
+    assert viewer._hatching_pass.style == "lines"
+    assert viewer._hatching_pass.color.hex == "#000000"
+
+
 def test_matcap_gui(controls, scene_viewer):
     controls.matcap_checkbox.setChecked(True)
     assert isinstance(scene_viewer.objects["sphere"][0].material, MatcapMeshMaterial)
@@ -1072,6 +1350,7 @@ def test_gui_reflects_api_state(scene_viewer):
     scene_viewer.set_environment("neon")
     scene_viewer.set_outline(thickness=2)
     scene_viewer.set_halo(color="auto", thickness=3, softness=0.5)
+    scene_viewer.set_hatching(style="dots", tone="light", spacing=8)
     scene_viewer.set_matcap("gold")
     scene_viewer.set_tonemapping("filmic", exposure=2.0)
 
@@ -1087,6 +1366,13 @@ def test_gui_reflects_api_state(scene_viewer):
     assert controls.halo_softness_slider.value() * controls.halo_softness_slider._step == (
         pytest.approx(0.5)
     )
+    assert controls.hatching_checkbox.isChecked()
+    assert controls.hatching_style_dropdown.currentText() == "Dots"
+    assert controls.hatching_tone_dropdown.currentText() == "Fixed light"
+    assert controls.hatching_fill_dropdown.currentText() == "Object colors"
+    slider = controls.hatching_spacing_slider
+    assert slider.value() * slider._step == pytest.approx(8)
+    assert not controls.hatching_angle_slider.isEnabled()
     assert controls.matcap_checkbox.isChecked()
     assert controls.matcap_dropdown.currentText() == "Gold"
     assert controls.tonemap_checkbox.isChecked()

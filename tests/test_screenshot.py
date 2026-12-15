@@ -79,8 +79,15 @@ def test_screenshot_supersampling_antialiases(scene_viewer):
     assert error(4) < 0.75 * error(2)
 
 
-@pytest.mark.parametrize("effect", ["outline", "halo"])
-def test_screenshot_scales_pixel_effects(scene_viewer, effect):
+@pytest.mark.parametrize(
+    "effect, kwargs",
+    [
+        ("outline", {"thickness": 2}),
+        ("halo", {"thickness": 2}),
+        ("hatching", {"spacing": 6, "density": 2}),
+    ],
+)
+def test_screenshot_scales_pixel_effects(scene_viewer, effect, kwargs):
     """Effects sized in pixels must come out the same size in the image.
 
     Rendering the frame at N times the output resolution would otherwise
@@ -99,7 +106,7 @@ def test_screenshot_scales_pixel_effects(scene_viewer, effect):
         """
         darkness = []
         for enabled in (False, True):
-            toggle(enabled, thickness=2) if enabled else toggle(False)
+            toggle(**kwargs) if enabled else toggle(False)
             img = _shot(scene_viewer, pixel_ratio=1, supersample=supersample, alpha=False)
             darkness.append((255 - img[..., :3].astype(float).mean(-1)).sum() / 255)
         return darkness[1] - darkness[0]
