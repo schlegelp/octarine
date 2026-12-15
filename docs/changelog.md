@@ -23,6 +23,12 @@ on the Github repository.
   drawing. Keeps the shape of large, pale meshes readable in print; with `fill="white"` it
   gives a drawing in black ink only (see [Hatching and stippling](effects.md#hatching-and-stippling))
 
+- colour bleeding: [`Viewer.set_ambient_occlusion`][octarine.Viewer.set_ambient_occlusion]
+  (and `add_effect("ao")` and the control panel) takes a new `bleed` parameter that adds light
+  bounced off nearby surfaces, in their colour - a cheap screen-space form of global
+  illumination that uses the same samples as the occlusion
+  (see [Colour bleeding](effects.md#colour-bleeding))
+
 #### Changes
 - `add_effect` now switches an existing effect back on when it is called with new parameters,
   for every effect - previously only ambient occlusion was, so e.g. `set_outline(False)`

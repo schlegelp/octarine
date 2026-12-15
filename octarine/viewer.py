@@ -1936,6 +1936,9 @@ class Viewer:
                       - power (default 1): exponent applied to the occlusion
                       - blur (default True): radius of the bilateral blur
                       - debug (default False): render the occlusion itself
+                      - bleed (default 0): colour bleeding, i.e. how much of
+                        the occluded light comes back bounced off nearby
+                        surfaces, in their colour (1 = all of it)
                     - outline:
                       - camera (default: the viewer's camera)
                       - color (default "#000"): outline color; its alpha is
@@ -4684,13 +4687,16 @@ class Viewer:
         power=1.0,
         blur=True,
         debug=False,
+        bleed=0.0,
     ):
         """Set a screen-space ambient occlusion (SSAO) effect for the viewer.
 
         Ambient light is otherwise applied uniformly, which leaves creases,
         cavities and the points where objects touch looking flat. This
         estimates how much of the surrounding hemisphere is blocked at each
-        pixel and darkens the image accordingly.
+        pixel and darkens the image accordingly. Optionally (see `bleed`) it
+        also adds colour bleeding: light bounced off nearby surfaces, in
+        their colour.
 
         Note that this is a screen-space post-processing effect: it applies
         to the entire rendered image (including overlay elements such as
@@ -4734,6 +4740,24 @@ class Viewer:
                     If True, render the occlusion itself as greyscale
                     instead of darkening the scene. Useful for finding a
                     `radius` that suits the scene.
+        bleed :     float
+                    Colour bleeding: how much of the light the occlusion
+                    takes away comes back bounced off the surfaces that
+                    block it, in their colour - so that e.g. a red object
+                    tints a white one next to it. 0 (default) turns it off,
+                    1 gives all of it back. Best on larger surfaces, such as
+                    close-ups or objects on a floor; see the docs on
+                    effects for its limits.
+
+        Examples
+        --------
+        >>> import octarine as oc
+        >>> v = oc.Viewer()
+        >>> v.set_ambient_occlusion()
+
+        With colour bleeding, reaching a little further:
+
+        >>> v.set_ambient_occlusion(bleed=1, radius=0.5)
 
         """
         if not enabled:
@@ -4749,28 +4773,23 @@ class Viewer:
         if radius is None:
             radius = self._default_ao_radius()
 
+        params = dict(
+            radius=radius,
+            intensity=intensity,
+            bias=bias,
+            samples=samples,
+            power=power,
+            blur=blur,
+            debug=debug,
+            bleed=bleed,
+        )
         if getattr(self, "_ao_pass", None) is None:
-            self._ao_pass = AmbientOcclusionPass(
-                self.camera,
-                radius=radius,
-                intensity=intensity,
-                bias=bias,
-                samples=samples,
-                power=power,
-                blur=blur,
-                debug=debug,
-            )
+            self._ao_pass = AmbientOcclusionPass(self.camera, **params)
             # Occlusion is part of the shading, so it has to run before the
             # anti-aliasing and any lens effects (e.g. depth of field)
             self._add_effect_pass(self._ao_pass, EFFECT_STAGES["ao"])
         else:
-            self._ao_pass.radius = radius
-            self._ao_pass.intensity = intensity
-            self._ao_pass.bias = bias
-            self._ao_pass.samples = samples
-            self._ao_pass.power = power
-            self._ao_pass.blur = blur
-            self._ao_pass.debug = debug
+            _update_pass(self._ao_pass, params)
         self._ao_pass.enabled = True
 
     @update_viewer(legend=False, bounds=False)

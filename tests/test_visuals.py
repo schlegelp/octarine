@@ -681,6 +681,43 @@ def test_ambient_occlusion_intensity():
     v.close()
 
 
+def test_color_bleeding():
+    """A red wall must tint the white floor next to it - only with `bleed`."""
+    v = _crease_scene(size=(200, 200))
+    v.set_colors({"wall": "#e03030"})
+    shot = partial(v.screenshot, filename=None, supersample=1)
+    plain = np.asarray(shot())[..., :3].astype(float)
+
+    v.set_ambient_occlusion(radius=3.0, samples=32)
+    ao = np.asarray(shot())[..., :3].astype(float)
+    v.set_ambient_occlusion(radius=3.0, samples=32, bleed=2)
+    bled = np.asarray(shot())[..., :3].astype(float)
+
+    def redness(image):
+        return image[..., 0] - image[..., 1]
+
+    # The floor right in front of the wall (the bottom of the crease) gets
+    # back light the occlusion took, and turns red; the open floor in the
+    # foreground stays as it was
+    column = bled.shape[1] // 2
+    tint = redness(bled)[:, column] - redness(ao)[:, column]
+    # Floor: neither the (red) wall nor the (black) background - picked in
+    # the render without occlusion, which darkens the very rows we want
+    floor = np.nonzero(
+        (redness(plain)[:, column] < 10) & (plain[:, column].min(-1) > 100)
+    )[0]
+    near, far = floor[:10], floor[-30:]
+    assert tint[near].max() > 5
+    assert bled[near, column].mean() > ao[near, column].mean() + 5
+    assert np.abs(bled[far, column] - ao[far, column]).max() < 2
+
+    # Turned off again, the image must be exactly what it was (the pass
+    # switches back to its smaller textures)
+    v.set_ambient_occlusion(radius=3.0, samples=32, bleed=0)
+    assert np.array_equal(np.asarray(shot())[..., :3], ao)
+    v.close()
+
+
 def test_ambient_occlusion_toggle(mesh):
     from octarine.shaders import AmbientOcclusionPass
 
@@ -735,7 +772,20 @@ def test_ambient_occlusion_toggle(mesh):
     assert ao.radius == pytest.approx(v._default_ao_radius())
     v.canvas.draw()
 
-    for kwargs in ({"radius": 0}, {"intensity": -1}, {"samples": 0}, {"power": 0}):
+    v.set_ambient_occlusion(bleed=0.5)
+    assert ao.bleed == 0.5
+    v.add_effect("ao", bleed=1)
+    assert ao.bleed == 1
+
+    for kwargs in (
+        {"radius": 0},
+        {"intensity": -1},
+        {"samples": 0},
+        {"power": 0},
+        {"bleed": -1},
+        {"bleed": float("nan")},
+        {"radius": float("inf")},
+    ):
         with pytest.raises(ValueError):
             v.set_ambient_occlusion(**kwargs)
     v.close()
@@ -869,6 +919,8 @@ def test_effects_controls_qt(mesh):
     assert ao.intensity == pytest.approx(0.5)
     ctrl.ao_samples_slider.setValue(round(32 / ctrl.ao_samples_slider._step))
     assert ao.samples == 32
+    ctrl.ao_bleed_slider.setValue(round(0.5 / ctrl.ao_bleed_slider._step))
+    assert ao.bleed == pytest.approx(0.5)
     ctrl.ao_blur_checkbox.setChecked(False)
     assert ao.blur == 0
     ctrl.ao_debug_checkbox.setChecked(True)

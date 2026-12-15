@@ -132,6 +132,34 @@ if __name__ == "__main__":
     finalize(grab(v), window, "ambient occlusion", "effects_ao")
     v.close()
 
+    # Colour bleeding: needs larger surfaces close together, which the bunnies
+    # are not - so a scene of its own, with coloured blocks on a white floor
+    v = oc.Viewer(offscreen=True, size=(RW, RH))
+    v.set_bgcolor("w")
+    floor = tm.creation.box((6, 0.1, 6))
+    floor.apply_translation([0, -0.05, 0])
+    v.add_mesh(floor, color="#eeeeee", name="floor")
+    cube = tm.creation.box((1, 1, 1))
+    cube.apply_translation([-0.9, 0.5, 0])
+    v.add_mesh(cube, color="#e03030", name="cube")
+    sphere = tm.creation.icosphere(subdivisions=4, radius=0.55)
+    sphere.apply_translation([0.25, 0.55, 0.1])
+    v.add_mesh(sphere, color="#f0f0f0", name="sphere")
+    block = tm.creation.box((0.6, 1.6, 0.6))
+    block.apply_translation([1.2, 0.8, -0.4])
+    v.add_mesh(block, color="#2a9d3a", name="block")
+    v.canvas.draw()  # octarine centres the camera on the first draw
+    v.camera.show_object(v.scene, view_dir=(-0.15, -0.55, -1.0), up=(0, 1, 0), scale=0.45)
+    v.set_ambient_occlusion(radius=0.8)
+    before = grab(v)
+    # `crop_window` looks for non-black pixels, i.e. not on white: the camera
+    # framing above does the job instead
+    full = (0, before.shape[0], 0, before.shape[1])
+    finalize(before, full, "ambient occlusion", "effects_ao_bleed_before")
+    v.set_ambient_occlusion(radius=0.8, bleed=1)
+    finalize(grab(v), full, "bleed=1", "effects_ao_bleed")
+    v.close()
+
     # Depth of field: autofocus snaps to the object nearest the view center;
     # extra pre-draws give the autofocus a depth frame to sample from
     v = make_scene()

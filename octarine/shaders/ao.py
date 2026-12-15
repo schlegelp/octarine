@@ -18,11 +18,25 @@ as an ``EffectPass`` that runs three steps of its own:
    occlusion without bleeding across depth discontinuities.
 3. A composite pass multiplies the occlusion into the rendered image.
 
+The same samples also give colour bleeding, if asked for (see `bleed`): a
+sample that hits a nearby surface picks up that surface's colour, and some
+of the light the occlusion takes away comes back in those colours - so a
+red object next to a white one tints it red, as light would in reality (a
+cheap screen-space form of global illumination). It works from the colours
+on screen, so only surfaces facing the camera bounce light, and only what is
+in view can bleed. The occlusion goes into the first channel of the
+off-screen textures and the bounced light into the other three, which only
+exist once bleeding has been used: until then the textures have a single
+channel, and reading the missing ones gives values that `bleed=0`
+multiplies away.
+
 Note that as a screen-space effect this applies to the entire rendered
 image - including overlay elements such as messages - and that objects
 which do not write depth (e.g. meshes with transparent alpha modes) neither
 cast nor receive occlusion.
 """
+
+import math
 
 import wgpu
 
@@ -78,6 +92,11 @@ class AmbientOcclusionPass(EffectPass):
     debug :     bool
                 If True, render the occlusion itself as greyscale instead
                 of darkening the scene. Useful for tuning `radius`.
+    bleed :     float
+                Colour bleeding: how much of the light the occlusion takes
+                away comes back as light bounced off the surfaces that block
+                it, in their colour. 0 (default) turns it off, 1 gives all
+                of it back. It follows `intensity`, `power` and `radius`.
 
     """
 
@@ -91,6 +110,7 @@ class AmbientOcclusionPass(EffectPass):
             projection_transform_inv="4x4xf4",
             radius="f4",
             bias="f4",
+            bleed="f4",
         )
 
         wgsl = (
@@ -117,13 +137,16 @@ class AmbientOcclusionPass(EffectPass):
                 return bayer2(a * 0.5) * 0.25 + bayer2(a);
             }
 
+            // Output: the ambient occlusion (r) and the light bounced onto
+            // this pixel (gba). Without bleeding the target has only the
+            // first channel, and the rest is dropped.
             @fragment
             fn fs_main(varyings: Varyings) -> @location(0) vec4<f32> {
                 let dims = vec2f(textureDimensions(depthTex));
                 let tex_index = vec2i(varyings.position.xy);
                 let depth = textureLoad(depthTex, tex_index, 0);
                 if (depth >= 1.0) {
-                    return vec4f(1.0, 0.0, 0.0, 1.0);  // no geometry here
+                    return vec4f(1.0, 0.0, 0.0, 0.0);  // no geometry here
                 }
 
                 let pos = to_view_pos(varyings.texCoord, depth);
@@ -146,6 +169,10 @@ class AmbientOcclusionPass(EffectPass):
                 let bias = u_effect.bias * radius;
 
                 var occlusion = 0.0;
+                var bounce = vec3f(0.0);
+                // Only to skip the colour reads: the composite is what
+                // applies (or zeroes) the bleeding
+                let bleed = u_effect.bleed > 0.0;
                 for (var i = 0; i < NUM_SAMPLES; i += 1) {
                     // Cosine-weighted direction in the hemisphere around the
                     // normal, taken from a golden-angle spiral
@@ -188,14 +215,20 @@ class AmbientOcclusionPass(EffectPass):
                     if (s_pos.z - sample_pos.z > bias) {
                         // Only count occluders within `radius`, else objects
                         // far in front cast a dark halo onto what is behind
-                        occlusion += smoothstep(
+                        let w = smoothstep(
                             0.0, 1.0, radius / max(abs(pos.z - s_pos.z), 1e-9)
                         );
+                        occlusion += w;
+                        // The surface that blocks this direction is also
+                        // what light bounces off towards us
+                        if (bleed) {
+                            bounce += textureLoad(colorTex, s_index, 0).rgb * w;
+                        }
                     }
                 }
 
                 let ao = clamp(1.0 - occlusion / f32(NUM_SAMPLES), 0.0, 1.0);
-                return vec4f(ao, 0.0, 0.0, 1.0);
+                return vec4f(ao, bounce / f32(NUM_SAMPLES));
             }
         """
         )
@@ -218,10 +251,10 @@ class AmbientOcclusionPass(EffectPass):
             fn fs_main(varyings: Varyings) -> @location(0) vec4<f32> {
                 let dims = vec2i(textureDimensions(aoTex));
                 let tex_index = vec2i(varyings.position.xy);
-                let center = textureLoad(aoTex, tex_index, 0).r;
+                let center = textureLoad(aoTex, tex_index, 0);
                 let center_depth = depth_at(tex_index);
                 if (center_depth >= 1.0) {
-                    return vec4f(center, 0.0, 0.0, 1.0);  // no geometry here
+                    return center;  // no geometry here
                 }
                 let center_z = to_view_depth(center_depth);
 
@@ -233,7 +266,7 @@ class AmbientOcclusionPass(EffectPass):
                 // Spatially this is a plain box filter over 2 * RADIUS taps
                 // rather than a Gaussian: only averaging whole tiles of the
                 // 4x4 sampling pattern cancels it exactly.
-                var acc = 0.0;
+                var acc = vec4f(0.0);
                 var w_acc = 0.0;
                 for (var i = -RADIUS; i < RADIUS; i += 1) {
                     let idx = clamp(tex_index + dir * i, vec2i(0), dims - 1);
@@ -243,11 +276,11 @@ class AmbientOcclusionPass(EffectPass):
                     }
                     let dz = (to_view_depth(s_depth) - center_z) / sigma_z;
                     let w = exp(-0.5 * dz * dz);
-                    acc += textureLoad(aoTex, idx, 0).r * w;
+                    acc += textureLoad(aoTex, idx, 0) * w;
                     w_acc += w;
                 }
                 // The center pixel is never background, so w_acc > 0
-                return vec4f(acc / w_acc, 0.0, 0.0, 1.0);
+                return acc / w_acc;
             }
         """
         )
@@ -257,11 +290,12 @@ class AmbientOcclusionPass(EffectPass):
             self._uniform_data["direction"] = direction
 
     class _CompositePass(FullQuadPass):
-        """Darken the rendered image by the occlusion."""
+        """Darken the rendered image by the occlusion, add bounced light."""
 
         uniform_type = dict(
             intensity="f4",
             power="f4",
+            bleed="f4",
             debug="f4",
         )
 
@@ -270,13 +304,23 @@ class AmbientOcclusionPass(EffectPass):
             fn fs_main(varyings: Varyings) -> @location(0) vec4<f32> {
                 let tex_index = vec2i(varyings.position.xy);
                 let color = textureLoad(colorTex, tex_index, 0);
-                let ao_raw = clamp(textureLoad(aoTex, tex_index, 0).r, 0.0, 1.0);
+                let s = textureLoad(aoTex, tex_index, 0);
+                let ao_raw = clamp(s.r, 0.0, 1.0);
                 let ao = pow(ao_raw, u_effect.power);
+                // The average colour of what blocks the light (`s.gba` is
+                // their sum, weighted like the occlusion, `1 - ao_raw`) ...
+                let hit = s.gba / max(1.0 - ao_raw, 1e-3);
                 if (u_effect.debug > 0.5) {
-                    return vec4f(ao, ao, ao, 1.0);
+                    // The occlusion, plus the light that comes back
+                    let d = vec3f(ao) + (1.0 - ao) * hit * u_effect.bleed;
+                    return vec4f(d, 1.0);
                 }
                 let f = clamp(mix(1.0, ao, u_effect.intensity), 0.0, 1.0);
-                return vec4f(color.rgb * f, color.a);
+                // ... sends back `bleed` of the light the darkening took,
+                // reflected in this surface's own colour. We do not know its
+                // actual (unlit) colour, so the lit one stands in for it.
+                let bounce = color.rgb * (1.0 - f) * hit * u_effect.bleed;
+                return vec4f(color.rgb * f + bounce, color.a);
             }
         """
 
@@ -290,6 +334,7 @@ class AmbientOcclusionPass(EffectPass):
         power=1.0,
         blur=True,
         debug=False,
+        bleed=0.0,
     ):
         super().__init__()
         self.camera = camera
@@ -298,6 +343,7 @@ class AmbientOcclusionPass(EffectPass):
         self.bias = bias
         self.power = power
         self.debug = debug
+        self.bleed = bleed
 
         # Each sub-pass keeps its own uniform buffer. That matters: they are
         # all recorded into a single command encoder, so two passes sharing a
@@ -325,7 +371,7 @@ class AmbientOcclusionPass(EffectPass):
     @radius.setter
     def radius(self, value):
         value = float(value)
-        if value <= 0:
+        if not (math.isfinite(value) and value > 0):
             raise ValueError(f"radius must be > 0, got {value}")
         self._radius = value
 
@@ -337,7 +383,7 @@ class AmbientOcclusionPass(EffectPass):
     @intensity.setter
     def intensity(self, value):
         value = float(value)
-        if value < 0:
+        if not (math.isfinite(value) and value >= 0):
             raise ValueError(f"intensity must be >= 0, got {value}")
         self._intensity = value
 
@@ -349,7 +395,7 @@ class AmbientOcclusionPass(EffectPass):
     @bias.setter
     def bias(self, value):
         value = float(value)
-        if value < 0:
+        if not (math.isfinite(value) and value >= 0):
             raise ValueError(f"bias must be >= 0, got {value}")
         self._bias = value
 
@@ -373,7 +419,7 @@ class AmbientOcclusionPass(EffectPass):
     @power.setter
     def power(self, value):
         value = float(value)
-        if value <= 0:
+        if not (math.isfinite(value) and value > 0):
             raise ValueError(f"power must be > 0, got {value}")
         self._power = value
 
@@ -395,6 +441,18 @@ class AmbientOcclusionPass(EffectPass):
                 p._set_template_var(blur_radius=value)
 
     @property
+    def bleed(self):
+        """Share of the occluded light that comes back as bounced light."""
+        return self._bleed
+
+    @bleed.setter
+    def bleed(self, value):
+        value = float(value)
+        if not (math.isfinite(value) and value >= 0):
+            raise ValueError(f"bleed must be >= 0, got {value}")
+        self._bleed = value
+
+    @property
     def debug(self):
         """Whether to render the occlusion itself instead of the scene."""
         return self._debug
@@ -403,12 +461,12 @@ class AmbientOcclusionPass(EffectPass):
     def debug(self, value):
         self._debug = bool(value)
 
-    def _create_textures(self, size):
-        """(Re-)create the two off-screen occlusion textures."""
+    def _create_textures(self, size, format):
+        """(Re-)create the two off-screen textures: occlusion + bounced light."""
         self._ao_textures = tuple(
             self._device.create_texture(
                 size=(size[0], size[1], 1),
-                format=wgpu.TextureFormat.r16float,
+                format=format,
                 usage=wgpu.TextureUsage.RENDER_ATTACHMENT
                 | wgpu.TextureUsage.TEXTURE_BINDING,
                 dimension=wgpu.TextureDimension.d2,
@@ -416,7 +474,7 @@ class AmbientOcclusionPass(EffectPass):
             for _ in range(2)
         )
         self._ao_views = tuple(t.create_view() for t in self._ao_textures)
-        self._ao_size = size
+        self._ao_size = (size, format)
 
     def render(self, command_encoder, color_tex, depth_tex, target_tex):
         if depth_tex is None:
@@ -427,8 +485,15 @@ class AmbientOcclusionPass(EffectPass):
             return
 
         size = (color_tex.texture.size[0], color_tex.texture.size[1])
-        if size != self._ao_size:
-            self._create_textures(size)
+        # The bounced light needs three more channels - only pay for them
+        # once bleeding is used. They stay after that: switching formats
+        # recompiles three shaders, which would stutter e.g. while a slider
+        # is dragged across 0.
+        rgba = wgpu.TextureFormat.rgba16float
+        used = self._ao_size is not None and self._ao_size[1] == rgba
+        format = rgba if self.bleed > 0 or used else wgpu.TextureFormat.r16float
+        if (size, format) != self._ao_size:
+            self._create_textures(size, format)
 
         # The camera matrices are only final at render time
         proj = self.camera.projection_matrix.T
@@ -439,8 +504,12 @@ class AmbientOcclusionPass(EffectPass):
         occlusion._uniform_data["projection_transform_inv"] = proj_inv
         occlusion._uniform_data["radius"] = self.radius
         occlusion._uniform_data["bias"] = self.bias
+        occlusion._uniform_data["bleed"] = self.bleed
         occlusion.render(
-            command_encoder, depthTex=depth_tex, targetTex=self._ao_views[0]
+            command_encoder,
+            depthTex=depth_tex,
+            colorTex=color_tex,
+            targetTex=self._ao_views[0],
         )
 
         # Separable blur: horizontal into the second texture, vertical back
@@ -459,6 +528,7 @@ class AmbientOcclusionPass(EffectPass):
         composite = self._composite_pass
         composite._uniform_data["intensity"] = self.intensity
         composite._uniform_data["power"] = self.power
+        composite._uniform_data["bleed"] = self.bleed
         composite._uniform_data["debug"] = float(self.debug)
         composite.render(
             command_encoder,
@@ -470,5 +540,6 @@ class AmbientOcclusionPass(EffectPass):
     def __repr__(self):
         return (
             f"<{self.__class__.__name__} radius={self.radius} "
-            f"intensity={self.intensity} samples={self.samples} at {hex(id(self))}>"
+            f"intensity={self.intensity} bleed={self.bleed} "
+            f"samples={self.samples} at {hex(id(self))}>"
         )

@@ -1232,7 +1232,8 @@ class Controls(AnimationControlsMixin, QtWidgets.QWidget):
             "Ambient Occlusion",
             "Darken creases, cavities and the points where objects touch by "
             "estimating how much of the surrounding hemisphere is blocked at "
-            "each pixel.",
+            "each pixel. Optionally adds colour bleeding: light bounced off "
+            "nearby surfaces, in their colour.",
             checked=ao_on,
         )
         self.ao_checkbox = self.ao_section.checkbox
@@ -1251,6 +1252,7 @@ class Controls(AnimationControlsMixin, QtWidgets.QWidget):
                 bias=value(self.ao_bias_slider),
                 samples=int(value(self.ao_samples_slider)),
                 power=value(self.ao_power_slider),
+                bleed=value(self.ao_bleed_slider),
                 blur=self.ao_blur_checkbox.isChecked(),
                 debug=self.ao_debug_checkbox.isChecked(),
             )
@@ -1344,6 +1346,23 @@ class Controls(AnimationControlsMixin, QtWidgets.QWidget):
             "Values > 1 restrict the effect to the darkest areas, values < 1 "
             "spread it out."
         )
+        self.ao_bleed_slider = self.create_effect_slider(
+            "Bleed",
+            min=0.0,
+            # Wide enough for whatever was set via the API, so that its value
+            # survives touching another control
+            max=max(2.0, ao_pass.bleed if ao_pass else 0),
+            step=0.05,
+            value=ao_pass.bleed if ao_pass else 0.0,
+            parent_layout=self.ao_section.content_layout,
+            callback=update_ao,
+        )
+        self.ao_bleed_slider.setToolTip(
+            "Colour bleeding: how much of the occluded light comes back "
+            "bounced off nearby surfaces, in their colour. 0 turns it off, 1 "
+            "gives all of it back. Best on larger surfaces, e.g. close-ups or "
+            "objects on a floor."
+        )
 
         # Blur + debug side by side - they are just two switches
         ao_checkbox_row = QtWidgets.QHBoxLayout()
@@ -1372,6 +1391,7 @@ class Controls(AnimationControlsMixin, QtWidgets.QWidget):
             self.ao_bias_slider,
             self.ao_samples_slider,
             self.ao_power_slider,
+            self.ao_bleed_slider,
             self.ao_blur_checkbox,
             self.ao_debug_checkbox,
         )

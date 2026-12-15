@@ -487,6 +487,45 @@ consequences worth knowing:
 The pass costs well under a millisecond per frame at the default sample
 count, and runs before the anti-aliasing and any depth of field.
 
+### Colour bleeding
+
+Light that hits a surface bounces off it in that surface's colour: a white
+object next to a red one picks up a red tint. `bleed` adds this, using the
+same samples as the occlusion:
+
+```python
+>>> v.set_ambient_occlusion(bleed=1, radius=0.8)
+```
+
+![ambient occlusion](_static/effects_ao_bleed_before.png){ width="49%" }
+![colour bleeding](_static/effects_ao_bleed.png){ width="49%" }
+
+`bleed` is how much of the light the occlusion takes away comes back as
+light bounced off the surfaces that block it, in their colour: 0 (the
+default) turns it off, 1 gives all of it back - a crease next to a white
+object then comes out as bright as the open floor, one next to a red object
+red. Values above 1 exaggerate the effect. It follows `intensity`, `power`
+and `radius` (which usually wants to be larger for bleeding than for
+occlusion alone). The extra colour channels cost about four times the
+memory of the occlusion alone, which is why they are only made once
+`bleed` is used. `debug=True` shows the bounced light, too.
+
+It works best where larger surfaces are close together - objects on a
+floor, close-ups. On thin objects such as neurites there is too little
+surface to bounce light, and the effect all but disappears. That also
+means it will not muddy colour-coded neurons in a typical figure.
+
+!!! note
+
+    Like the occlusion, the bounced light is worked out from what is on
+    screen: only surfaces the camera can see give off light, in the colour
+    they have on screen. Light from the side of an object facing away from
+    the camera is missing, and the side that is visible can spill a little
+    colour where real light would not - e.g. onto the floor around an
+    object's silhouette. And since the surface receiving the light is only
+    known by its lit colour, sides in shadow receive less bounced light
+    than they would in reality.
+
 ## Outlines
 
 [`octarine.Viewer.set_outline`][] draws a line wherever the geometry has an
