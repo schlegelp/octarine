@@ -13,7 +13,10 @@ on the Github repository.
   themselves. Unlike an outline it leaves thin objects such as neurons their full color, which
   makes pale objects readable on a white background, e.g. in figures for print. With
   `color="auto"` each object gets a halo in a darker shade of its own color
-  (see [Halos](effects.md#halos))
+  (see [Halos](effects.md#halos)). With `behind="gap"` the halo cuts a gap into objects
+  further back instead, for the white gaps at crossings of a pen-and-ink drawing; in a
+  screenshot with a transparent background the gaps are holes
+  (see [Gaps at crossings](effects.md#gaps-at-crossings))
 - new [`Viewer.set_hatching`][octarine.Viewer.set_hatching] method (also available as
   `add_effect("hatching")` and in the control panel): redraws the shading of objects with lines
   (hatching) or dots (stippling) that get denser the darker the surface, like a pen-and-ink

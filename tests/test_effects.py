@@ -2,6 +2,7 @@
 
 import os
 import pytest
+import warnings
 import numpy as np
 import pygfx as gfx
 import trimesh as tm
@@ -592,28 +593,131 @@ def test_halo_softness(sphere_viewer):
     assert (soft > 10).sum() == pytest.approx((hard > 10).sum(), rel=0.2)
 
 
-@pytest.mark.parametrize("behind", [-2.0, 2.0])
-def test_halo_on_objects_behind(viewer, behind):
-    """Overlaps take a halo on the object behind - unless switched off.
+def _crossing_scene(viewer, z=2.0, color="#444"):
+    """A box passing in front of (or behind) a sphere, well clear in depth.
 
-    The box sits well clear of the sphere in depth, on either side of it:
-    where two objects merely intersect there is no step in depth, and
-    rightly no halo either.
-
+    Where two objects merely intersect there is no step in depth, and
+    rightly no halo either - hence the gap between them.
     """
     viewer.set_bgcolor("w")
-    viewer.add_mesh(tm.creation.icosphere(subdivisions=3, radius=0.8), color="w")
+    viewer.add_mesh(tm.creation.icosphere(subdivisions=3, radius=0.8), color=color)
     box = tm.creation.box((1.0, 1.0, 1.0))
-    box.apply_translation([0.7, -0.4, behind])
-    viewer.add_mesh(box, color="w")
+    box.apply_translation([0.7, -0.4, z])
+    viewer.add_mesh(box, color=color)
+    return viewer
+
+
+@pytest.mark.parametrize("behind", [-2.0, 2.0])
+def test_halo_on_objects_behind(viewer, behind):
+    """Overlaps take a halo on the object behind - unless switched off."""
+    _crossing_scene(viewer, z=behind, color="w")
 
     viewer.set_halo(thickness=3, debug=True)
     inside = _object_mask(viewer)
     on_objects = (_render(viewer)[inside].max(axis=-1) > 128).sum()
     assert on_objects > 100
 
-    viewer.set_halo(thickness=3, background_only=True, debug=True)
+    viewer.set_halo(thickness=3, behind="none", debug=True)
     assert (_render(viewer)[inside].max(axis=-1) > 128).sum() == 0
+
+
+@pytest.fixture()
+def crossing_viewer(viewer):
+    """A dark box passing in front of a dark sphere."""
+    return _crossing_scene(viewer)
+
+
+def _gap_pixels(viewer, **halo):
+    """Pixels a halo with `behind="gap"` cuts into the sphere.
+
+    Returns them along with the renders without and with the halo, and the
+    pixels the objects cover (including their anti-aliased edges).
+    """
+    covered = _object_mask(viewer, erode=0)
+    viewer.set_halo(False)
+    plain = _render(viewer)
+    viewer.set_halo(behind="gap", thickness=3, **halo)
+    gapped = _render(viewer)
+    gaps = _erode(covered, 2) & (np.abs(gapped - plain).max(-1) > 40)
+    return gaps, plain, gapped, covered
+
+
+def test_halo_gaps(crossing_viewer):
+    """Where the box crosses the sphere, the sphere gets a white gap."""
+    gaps, plain, gapped, covered = _gap_pixels(crossing_viewer)
+    assert gaps.sum() > 100
+    assert np.median(gapped[gaps]) > 240  # the white background
+
+    # ... while the halo on the background stays black
+    assert (gapped[~covered].max(-1) < 64).sum() > 100
+
+    # The default draws the (black) halo there instead
+    crossing_viewer.set_halo(thickness=3)
+    assert np.median(_render(crossing_viewer)[gaps]) < 64
+
+
+def test_halo_gaps_only(crossing_viewer):
+    """With `color=None` the background is left alone."""
+    gaps, plain, gapped, covered = _gap_pixels(crossing_viewer, color=None)
+    assert gaps.sum() > 100
+    # Away from the objects' anti-aliased edges, which blend with a gap
+    outside = _erode(~covered, 2)
+    assert np.array_equal(gapped[outside], plain[outside])
+
+
+def test_halo_gaps_follow_the_background(crossing_viewer):
+    """Gaps show the background - also one changed after the fact."""
+    gaps, _, _, _ = _gap_pixels(crossing_viewer, color=None)
+    # The gaps' own edges are anti-aliased against the sphere: leave them out
+    gaps = _erode(gaps, 2)
+    assert gaps.sum() > 50
+
+    # A gradient, bottom to top: the leftmost column is all background
+    crossing_viewer.set_bgcolor("#000", "#fff")
+    gapped = _render(crossing_viewer)
+    background = gapped[:, 0][:, None, :].repeat(gapped.shape[1], 1)
+    assert np.abs(gapped[gaps] - background[gaps]).max() < 4
+
+
+def test_halo_gaps_environment(crossing_viewer):
+    """Over an environment background, gaps take its average color."""
+    crossing_viewer.set_environment("sunset", show_background=True)
+    crossing_viewer.set_halo(behind="gap")
+    colors = crossing_viewer._background_colors()
+    # Warm, light - not the plain background color left over underneath
+    assert colors.r > colors.b > 0.5
+
+
+def test_halo_explicit_background(viewer):
+    """A background given explicitly must not be replaced by the viewer's."""
+    viewer.add_effect("halo", behind="gap", background="#f00")
+    assert viewer._halo_pass.background_source is None
+    assert viewer._halo_pass.background[0].hex == "#ff0000"
+
+
+def test_halo_color_none_warns(viewer):
+    with pytest.warns(UserWarning, match="draws nothing"):
+        viewer.set_halo(color=None)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        viewer.set_halo(color=None, behind="gap")
+
+
+def test_halo_gaps_transparent(crossing_viewer):
+    """On a transparent screenshot, gaps are holes and add no rim."""
+
+    def alpha():
+        image = crossing_viewer.screenshot(filename=None, alpha=True)
+        return np.asarray(image)[..., 3]
+
+    plain = alpha()
+    covered = plain == 255
+    crossing_viewer.set_halo(behind="gap", color=None, thickness=3)
+    gapped = alpha()
+    assert (gapped[_erode(covered, 2)] < 10).sum() > 100
+    # No rim: away from the objects' edges, coverage is as it was
+    outside = _erode(~covered, 2)
+    assert np.array_equal(gapped[outside], plain[outside])
 
 
 def test_halo_auto_color(viewer):
@@ -693,6 +797,10 @@ def test_halo_errors(viewer):
         HaloPass(viewer.camera, softness=2)
     with pytest.raises(ValueError, match="depth_threshold"):
         HaloPass(viewer.camera, depth_threshold=0)
+    with pytest.raises(ValueError, match="behind"):
+        HaloPass(viewer.camera, behind="gaps")
+    with pytest.raises(ValueError, match="background"):
+        HaloPass(viewer.camera, background=["w", "k", "r"])
     # Thicker than the shader's search radius is capped, with a warning
     with pytest.warns(UserWarning, match="capped"):
         assert HaloPass(viewer.camera, thickness=100).thickness == 16
@@ -1119,9 +1227,12 @@ def test_add_effect_route(viewer):
     viewer.add_effect("tonemap", disable=True)
     assert viewer._tonemap_pass is None
 
-    viewer.add_effect("halo", thickness=3, color="auto")
+    viewer.add_effect("halo", thickness=3, color="auto", behind="gap")
     assert viewer._halo_pass.thickness == 3
     assert viewer._halo_pass.color == "auto"
+    assert viewer._halo_pass.behind == "gap"
+    # Also a pass made this way is told about the background
+    assert viewer._halo_pass.background_source is not None
     viewer.add_effect("halo", disable=True)
     assert viewer._halo_pass is None
 
@@ -1191,8 +1302,8 @@ def test_halo_gui(controls, scene_viewer):
     slider.setValue(round(0.5 / slider._step))
     assert scene_viewer._halo_pass.softness == pytest.approx(0.5)
 
-    controls.halo_background_checkbox.setChecked(True)
-    assert scene_viewer._halo_pass.background_only
+    controls.halo_behind_dropdown.setCurrentIndex(1)
+    assert scene_viewer._halo_pass.behind == "gap"
 
     controls.halo_color_dropdown.setCurrentIndex(1)  # white
     assert scene_viewer._halo_pass.color.hex.lower() == "#ffffff"
@@ -1200,6 +1311,11 @@ def test_halo_gui(controls, scene_viewer):
     # "auto" has no opacity of its own
     controls.halo_color_dropdown.setCurrentIndex(3)
     assert scene_viewer._halo_pass.color == "auto"
+    assert not controls.halo_opacity_slider.isEnabled()
+
+    # ... nor has "None"
+    controls.halo_color_dropdown.setCurrentIndex(4)
+    assert scene_viewer._halo_pass.color is None
     assert not controls.halo_opacity_slider.isEnabled()
 
     controls.halo_checkbox.setChecked(False)
@@ -1217,10 +1333,10 @@ def test_halo_gui_keeps_api_settings(scene_viewer):
     controls = Controls(scene_viewer)
     assert controls.halo_color_dropdown.currentText() == "Custom"
 
-    controls.halo_background_checkbox.setChecked(True)
+    controls.halo_behind_dropdown.setCurrentIndex(2)
     halo = scene_viewer._halo_pass
-    assert halo.background_only
-    assert halo.color.hex.lower() == "#ff0000"
+    assert halo.behind == "none"
+    assert halo.color.hex == "#ff0000"
     assert halo.thickness == pytest.approx(12)
     assert halo.depth_threshold == pytest.approx(0.1)
 

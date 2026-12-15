@@ -1527,19 +1527,25 @@ class Controls(AnimationControlsMixin, QtWidgets.QWidget):
         )
         self.halo_checkbox = self.halo_section.checkbox
 
-        # "Auto" takes each object's own color, darkened; the API takes any
+        # "Auto" takes each object's own color, darkened, and "None" draws no
+        # halo on the background (e.g. for gaps only); the API takes any
         # color (see `Viewer.set_halo`)
         halo_colors = [
             ("Black", "#000"),
             ("White", "#fff"),
             ("Grey", "#888"),
             ("Object color", "auto"),
+            ("None", None),
         ]
 
-        def norm(c):
+        def is_rgba(c):
+            """Whether `c` is an actual color, i.e. not "auto" or None."""
             # N.B. not `c == "auto"`: comparing a `gfx.Color` to a string
             # makes pygfx parse the string as a color
-            return c if isinstance(c, str) and c == "auto" else gfx.Color(c).hex.lower()
+            return c is not None and not (isinstance(c, str) and c == "auto")
+
+        def norm(c):
+            return gfx.Color(c).hex if is_rgba(c) else c
 
         # A color set via the API that is none of the above gets an entry of
         # its own, so that touching another control does not replace it
@@ -1554,7 +1560,7 @@ class Controls(AnimationControlsMixin, QtWidgets.QWidget):
                 return slider.value() * slider._step
 
             color = halo_color()
-            if color != "auto":
+            if is_rgba(color):
                 color = (*gfx.Color(color).rgb, value(self.halo_opacity_slider))
             # There is no control for the depth threshold: keep whatever was
             # set via the API
@@ -1564,14 +1570,15 @@ class Controls(AnimationControlsMixin, QtWidgets.QWidget):
                 thickness=value(self.halo_thickness_slider),
                 softness=value(self.halo_softness_slider),
                 depth_threshold=current.depth_threshold if current else 0.02,
-                background_only=self.halo_background_checkbox.isChecked(),
+                behind=HALO_BEHIND[self.halo_behind_dropdown.currentIndex()],
                 debug=self.halo_debug_checkbox.isChecked(),
             )
 
         def sync_opacity_enabled():
-            # The opacity is part of the color, which "auto" does not have
+            # The opacity is part of the color, which "auto" and "None" do
+            # not have
             self.halo_opacity_slider.setEnabled(
-                self.halo_checkbox.isChecked() and halo_color() != "auto"
+                self.halo_checkbox.isChecked() and is_rgba(halo_color())
             )
 
         def update_halo(*args):
@@ -1600,7 +1607,7 @@ class Controls(AnimationControlsMixin, QtWidgets.QWidget):
             step=0.05,
             value=(
                 halo_pass.color.a
-                if halo_on and not isinstance(halo_pass.color, str)
+                if halo_on and is_rgba(halo_pass.color)
                 else 1.0
             ),
             parent_layout=self.halo_section.content_layout,
@@ -1626,16 +1633,22 @@ class Controls(AnimationControlsMixin, QtWidgets.QWidget):
             callback=lambda v: update_halo(),
         )
 
-        self.halo_background_checkbox = QtWidgets.QCheckBox("Background only")
-        self.halo_background_checkbox.setToolTip(
-            "Draw the halo on the background only, not on objects further "
-            "back. Keeps dense scenes from filling up with halos."
+        # What to draw on objects further back (see `Viewer.set_halo`), in
+        # the order of `HALO_BEHIND`. (Without shaders the section is greyed
+        # out, and this is never needed.)
+        HALO_BEHIND = shaders.HALO_BEHIND if shaders_available else ()
+        self.halo_behind_dropdown = self.create_effect_dropdown(
+            "Behind objects",
+            ["Halo", "Gap", "Nothing"],
+            HALO_BEHIND.index(halo_pass.behind) if halo_on else 0,
+            self.halo_section.content_layout,
         )
-        self.halo_background_checkbox.setChecked(
-            halo_pass.background_only if halo_on else False
+        self.halo_behind_dropdown.setToolTip(
+            "What to draw on objects further back, where another one passes "
+            "in front: the halo, a gap (the background showing through), or "
+            "nothing - which keeps dense scenes from filling up with halos."
         )
-        self.halo_background_checkbox.toggled.connect(update_halo)
-        self.halo_section.content_layout.addWidget(self.halo_background_checkbox)
+        self.halo_behind_dropdown.currentIndexChanged.connect(update_halo)
 
         self.halo_debug_checkbox = QtWidgets.QCheckBox("Show halo only")
         self.halo_debug_checkbox.setToolTip(
@@ -1651,7 +1664,7 @@ class Controls(AnimationControlsMixin, QtWidgets.QWidget):
             self.halo_opacity_slider,
             self.halo_thickness_slider,
             self.halo_softness_slider,
-            self.halo_background_checkbox,
+            self.halo_behind_dropdown,
             self.halo_debug_checkbox,
         )
 

@@ -151,6 +151,12 @@ if __name__ == "__main__":
         ("effects_halo_before", "white background", None),
         ("effects_halo", "halo", {}),
         ("effects_halo_auto", 'halo, color="auto"', {"color": "auto"}),
+        ("effects_halo_gaps", 'behind="gap"', {"behind": "gap"}),
+        (
+            "effects_halo_gaps_only",
+            'behind="gap", color=None',
+            {"behind": "gap", "color": None},
+        ),
     ]:
         v = make_scene()
         v.set_bgcolor("w")

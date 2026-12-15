@@ -387,7 +387,7 @@ Currently supported effects:
 | `"depth"`  | Renders scene depth as shades of grey (near = dark, far = light), normalized to the visible geometry. With `overlay=True` the objects' own colors are kept and darkened with distance instead (depth cueing). | `overlay` (default False), `strength` (default 0.9) |
 | `"ao"`     | Screen-space ambient occlusion: darkens creases, cavities and contact points. See [below](#ambient-occlusion). | `radius`, `intensity`, `bias`, `samples`, `power`, `blur`, `debug` |
 | `"outline"` | Draws a line around silhouettes and along creases. See [below](#outlines). | `color`, `thickness`, `depth_threshold`, `normal_threshold`, `debug` |
-| `"halo"`   | Paints a band of color behind objects, without drawing over them. See [below](#halos). | `color`, `thickness`, `softness`, `depth_threshold`, `background_only`, `debug` |
+| `"halo"`   | Paints a band of color behind objects, without drawing over them. See [below](#halos). | `color`, `thickness`, `softness`, `depth_threshold`, `behind`, `debug` |
 | `"hatching"` | Redraws the shading with lines or dots that get denser the darker the surface. See [below](#hatching-and-stippling). | `style`, `color`, `spacing`, `angle`, `density`, `tone`, `fill` |
 | `"tonemap"` | Compresses the high dynamic range image into what the display can show; also the exposure control. See [below](#tone-mapping-and-exposure). | `mode`, `exposure`, `white_point` |
 | `"normal"` | Renders normals reconstructed from the depth buffer.           | - |
@@ -561,7 +561,8 @@ alone and adds a border on the outside, so the object keeps its color,
 reads bolder, and stands out even when it is pale against a white
 background - which is exactly the situation in a figure that is going to
 be printed. Where two objects overlap, the halo lands on the one behind,
-which separates them and shows which one is in front.
+which separates them and shows which one is in front - or, if you prefer,
+cuts a gap into it (see [below](#gaps-at-crossings)).
 
 ```python
 >>> v = oc.Viewer()
@@ -588,20 +589,58 @@ The parameters:
   the effect, so `"#0008"` gives a lighter halo. `"auto"` uses the color of
   the object casting the halo, darkened: differently colored objects then
   keep their identity instead of all getting the same black border. On a
-  dark background, a light halo (e.g. `"#fff"`) does the same job
+  dark background, a light halo (e.g. `"#fff"`) does the same job. `None`
+  draws no halo on the background, for [gaps](#gaps-at-crossings) only
 - `thickness`: width in physical pixels, at most 16; 1-3 is usually plenty
 - `softness`: 0 (the default) gives the halo a hard edge, 1 fades it out
   from the object to its outer rim - more of a glow than a border
 - `depth_threshold`: how far in front of a surface another object has to
   be for its halo to land on that surface, relative to the distance from
   the camera. Raise it if halos show up inside a single object
-- `background_only`: draw the halo on the background only. In dense scenes
-  halos cast onto other objects can fill the gaps between them; this keeps
-  just the outer border
+- `behind`: what to draw on an object where another one passes in front
+  of it. `"halo"` (the default) draws the halo there, too; `"gap"` lets the
+  background show through (see [below](#gaps-at-crossings)); `"none"`
+  leaves it alone, which keeps dense scenes from filling up with halos
 - `debug`: render the halo as white on black
 
 Halos and outlines can be used together: the outline draws the creases
 within each object, the halo the border around it.
+
+### Gaps at crossings
+
+Pen-and-ink drawings - of neurons, say, or of wiring - show where one line
+passes over another by breaking the line behind: a small white gap on
+either side of the one in front. `behind="gap"` does the same. Where an
+object passes in front of another, the one behind shows the background
+instead of the halo, so it looks cut:
+
+```python
+>>> # A black border on the background, white gaps at crossings
+>>> v.set_halo(behind='gap')
+
+>>> # Gaps only, no border
+>>> v.set_halo(behind='gap', color=None)
+```
+
+![halo](_static/effects_halo.png){ width="32%" }
+![halo with behind="gap"](_static/effects_halo_gaps.png){ width="32%" }
+![halo with behind="gap", color=None](_static/effects_halo_gaps_only.png){ width="32%" }
+
+The gaps take the background color, including linear gradients (see
+[`set_bgcolor`][octarine.Viewer.set_bgcolor]); radial gradients and
+environment backgrounds get a single color for now (the gradient's middle
+color, the environment's average). In a screenshot with a transparent
+background the gaps are holes, so the figure can go on any background.
+
+Effects that work from depth and run after the halo - depth cueing
+(`add_effect("depth", overlay=True)`) and fog - still see the object behind
+a gap, and shade the gap as if it were that object. Don't combine them with
+gaps.
+
+Gaps also appear where an object crosses *itself*, e.g. in the dense
+branches around a neuron's cell body - the pass only sees colors and depth,
+not which object a pixel belongs to. If that speckles dense areas too much,
+raise `depth_threshold` so that only bigger steps in depth get a gap.
 
 !!! tip "Figures for print"
 

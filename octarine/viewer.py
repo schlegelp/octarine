@@ -5,6 +5,7 @@ import cmap
 import uuid
 import random
 import inspect
+import warnings
 
 import numpy as np
 import pygfx as gfx
@@ -93,6 +94,7 @@ EFFECT_ATTRS = {
 
 EFFECT_STAGES = {"ao": 0, "hatching": 0.25, "halo": 0.5, "outline": 1, "tonemap": 3}
 DEFAULT_EFFECT_STAGE = 2
+
 PPAA_EFFECT_STAGE = 4
 
 # Effect-pass parameters that are expressed in physical pixels, and hence have
@@ -117,6 +119,22 @@ PIXEL_SCALED_EFFECT_PARAMS = {
     "EDLPass": {"radius": None},
     "DDAAPass": {"max_edge_iters": 20},  # length of the edge search, in pixels
 }
+
+
+def _update_pass(effect_pass, params):
+    """Set parameters on an effect pass - all of them, or none.
+
+    The setters check their values; if one refuses, those set before it are
+    restored, so that a bad value cannot leave the pass half-updated.
+    """
+    old = {name: getattr(effect_pass, name) for name in params}
+    try:
+        for name, value in params.items():
+            setattr(effect_pass, name, value)
+    except Exception:
+        for name, value in old.items():
+            setattr(effect_pass, name, value)
+        raise
 
 # TODO
 # - add styles for viewer (lights, background, etc.) - e.g. .set_style(dark)
@@ -1932,14 +1950,16 @@ class Viewer:
                       - camera (default: the viewer's camera)
                       - color (default "#000"): halo color, its alpha is the
                         strength of the effect; "auto" uses each object's
-                        own color, darkened
+                        own color, darkened; None for no halo on the
+                        background
                       - thickness (default 2): width in physical pixels
                       - softness (default 0): 0 = hard edge, 1 = fades out
                         towards the rim
                       - depth_threshold (default 0.02): relative step in
                         depth a surface needs to receive a halo
-                      - background_only (default False): no halos on
-                        objects further back
+                      - behind (default "halo"): what to draw on objects
+                        further back - "halo", "gap" (the background shows
+                        through) or "none"
                       - debug (default False): render the halo itself
                     - hatching:
                       - camera (default: the viewer's camera)
@@ -2041,6 +2061,10 @@ class Viewer:
             # pass instead of each adding one of their own
             if effect in EFFECT_ATTRS:
                 setattr(self, EFFECT_ATTRS[effect], p)
+            if effect == "halo" and "background" not in kwargs:
+                # Its gaps show the background, as it is when they render -
+                # unless told otherwise
+                p.background_source = self._background_colors
         else:
             # Update parameters
             for k, v in kwargs.items():
@@ -4361,6 +4385,10 @@ class Viewer:
         self._env_map = procedural_env_map(
             preset, resolution=resolution, rotation=rotation, **overrides
         )
+        # What stands in for it where a single color is needed, e.g. the
+        # halo's gaps: its average, which is linear and may exceed white
+        mean = self._env_map.texture.data[..., :3].reshape(-1, 3).mean(axis=0)
+        self._env_mean_color = gfx.Color.from_physical(*np.clip(mean, 0, 1))
         self._env_settings = dict(
             pbr=bool(pbr),
             roughness=float(roughness),
@@ -4842,7 +4870,7 @@ class Viewer:
         thickness=2.0,
         softness=0.0,
         depth_threshold=0.02,
-        background_only=False,
+        behind="halo",
         debug=False,
     ):
         """Paint a halo behind objects.
@@ -4854,7 +4882,8 @@ class Viewer:
         neurons: they keep all of their color, read bolder, and stand out
         even when pale against a white background - e.g. in a figure that
         is going to be printed. Where objects overlap, the halo lands on the
-        one behind and shows which is in front.
+        one behind and shows which is in front - or, with `behind="gap"`,
+        cuts a gap into it, the way a pen-and-ink drawing shows crossings.
 
         Note that this is a screen-space post-processing effect: it applies
         to the entire rendered image, and objects that do not write depth
@@ -4866,14 +4895,15 @@ class Viewer:
         enabled :   bool
                     Use `viewer.set_halo(False)` to turn the effect off
                     again.
-        color :     str | tuple | "auto"
+        color :     str | tuple | "auto" | None
                     Color of the halo. Its alpha channel doubles as the
                     strength of the effect, so e.g. "#0008" gives a lighter
                     halo. "auto" uses the color of the object casting the
                     halo, darkened - differently colored objects then keep
                     their identity instead of all getting the same black
                     border. On a dark background, a light halo (e.g. "#fff")
-                    does the same job.
+                    does the same job. None draws no halo on the background,
+                    e.g. for gaps at crossings only.
         thickness : float
                     Width of the halo in physical pixels, at most 16. 1-3
                     is usually plenty.
@@ -4886,11 +4916,21 @@ class Viewer:
                     object in front of it to receive that object's halo,
                     relative to its distance from the camera. Raise it if
                     halos show up across the inside of a single object.
-        background_only : bool
-                    If True, draw the halo on the background only, not on
-                    objects further back. Useful in dense scenes, where
-                    halos cast onto each other fill the gaps between
-                    objects.
+        behind :    "halo" | "gap" | "none"
+                    What to draw on objects further back, where another one
+                    passes in front of them. "halo" (default) draws the halo
+                    there, too. "gap" lets the background show through
+                    instead, so the object behind looks cut where the other
+                    one crosses it; in a screenshot with a transparent
+                    background the gap is a hole. "none" leaves them alone,
+                    which keeps dense scenes from filling up with halos.
+                    Gaps follow the background color, including linear
+                    gradients (see `Viewer.set_bgcolor`); radial gradients
+                    and environment backgrounds get a single color (the
+                    gradient's middle one, the environment's average).
+                    Effects that work from depth and run later - depth
+                    cueing, fog - still see the object behind a gap and
+                    shade it as such.
         debug :     bool
                     If True, render the halo as white on black instead of
                     drawing it over the scene.
@@ -4906,6 +4946,10 @@ class Viewer:
 
         >>> v.set_halo(color="auto", thickness=3, softness=0.5)
 
+        A black border around objects, and white gaps where they cross:
+
+        >>> v.set_halo(behind="gap")
+
         """
         if not enabled:
             if self._halo_pass is not None:
@@ -4914,26 +4958,29 @@ class Viewer:
 
         from .shaders import HaloPass
 
-        if self._halo_pass is None:
-            self._halo_pass = HaloPass(
-                self.camera,
-                color=color,
-                thickness=thickness,
-                softness=softness,
-                depth_threshold=depth_threshold,
-                background_only=background_only,
-                debug=debug,
+        if color is None and behind != "gap":
+            warnings.warn(
+                'A halo with color=None draws nothing unless behind="gap".',
+                stacklevel=3,  # past `update_viewer`
             )
+
+        params = dict(
+            color=color,
+            thickness=thickness,
+            softness=softness,
+            depth_threshold=depth_threshold,
+            behind=behind,
+            debug=debug,
+        )
+        if self._halo_pass is None:
+            self._halo_pass = HaloPass(self.camera, **params)
+            # Its gaps show the background, as it is when they render
+            self._halo_pass.background_source = self._background_colors
             # Part of the shading, like the outlines: it belongs under a lens
             # effect (and has to be blurred by it), not on top of it
             self._add_effect_pass(self._halo_pass, EFFECT_STAGES["halo"])
         else:
-            self._halo_pass.color = color
-            self._halo_pass.thickness = thickness
-            self._halo_pass.softness = softness
-            self._halo_pass.depth_threshold = depth_threshold
-            self._halo_pass.background_only = background_only
-            self._halo_pass.debug = debug
+            _update_pass(self._halo_pass, params)
         self._halo_pass.enabled = True
 
     @update_viewer(legend=False, bounds=False)
@@ -5026,16 +5073,12 @@ class Viewer:
             tone=tone,
             fill=fill,
         )
-        # Building the pass checks every value first, so that a bad one
-        # cannot leave an existing pass half-updated
-        new_pass = HatchingPass(self.camera, **params)
         if self._hatching_pass is None:
-            self._hatching_pass = new_pass
+            self._hatching_pass = HatchingPass(self.camera, **params)
             # Part of the shading: under halos, outlines and lens effects
             self._add_effect_pass(self._hatching_pass, EFFECT_STAGES["hatching"])
         else:
-            for name, value in params.items():
-                setattr(self._hatching_pass, name, value)
+            _update_pass(self._hatching_pass, params)
         self._hatching_pass.enabled = True
 
     @update_viewer(legend=False, bounds=False)
@@ -5257,6 +5300,26 @@ class Viewer:
         colormap = {s: tuple(colors[i].rgba) for i, s in enumerate(objects)}
 
         self.set_colors(colormap)
+
+    def _background_colors(self):
+        """The background as one, two or four colors, for effect passes.
+
+        Fully transparent while the background is hidden, i.e. during a
+        screenshot with a transparent background. Linear gradients come back
+        as their corner colors; for backgrounds that are not plain colors at
+        all - radial gradients, environment maps - a single color stands in.
+        """
+        if not self._background.visible:
+            return (0, 0, 0, 0)
+        from .shaders import GradientBackgroundMaterial
+
+        material = self._background.material
+        if isinstance(material, GradientBackgroundMaterial):
+            return material.color_mid
+        if isinstance(material, gfx.BackgroundSkyboxMaterial):
+            return self._env_mean_color
+        # Plain colors and linear gradients, as set by `set_bgcolor`
+        return self._bgcolor
 
     def set_bgcolor(self, c, *more):
         """Set background color.
