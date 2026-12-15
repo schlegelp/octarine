@@ -12,6 +12,7 @@ They roughly fall into three categories:
    [`add_effect`](#post-processing-effects),
    [ambient occlusion](#ambient-occlusion),
    [outlines](#outlines),
+   [halos](#halos),
    [depth of field](#depth-of-field) and
    [tone mapping](#tone-mapping-and-exposure)
 
@@ -385,12 +386,13 @@ Currently supported effects:
 | `"depth"`  | Renders scene depth as shades of grey (near = dark, far = light), normalized to the visible geometry. With `overlay=True` the objects' own colors are kept and darkened with distance instead (depth cueing). | `overlay` (default False), `strength` (default 0.9) |
 | `"ao"`     | Screen-space ambient occlusion: darkens creases, cavities and contact points. See [below](#ambient-occlusion). | `radius`, `intensity`, `bias`, `samples`, `power`, `blur`, `debug` |
 | `"outline"` | Draws a line around silhouettes and along creases. See [below](#outlines). | `color`, `thickness`, `depth_threshold`, `normal_threshold`, `debug` |
+| `"halo"`   | Paints a band of color behind objects, without drawing over them. See [below](#halos). | `color`, `thickness`, `softness`, `depth_threshold`, `background_only`, `debug` |
 | `"tonemap"` | Compresses the high dynamic range image into what the display can show; also the exposure control. See [below](#tone-mapping-and-exposure). | `mode`, `exposure`, `white_point` |
 | `"normal"` | Renders normals reconstructed from the depth buffer.           | - |
 | `"bloom"`  | Physically-based bloom: makes bright regions glow.             | `bloom_strength`, `max_mip_levels`, `filter_radius`, `use_karis_average` |
 
 Passes run in a fixed order, whatever order you switch them on in: ambient
-occlusion, then outlines, then lens and image effects (depth of field,
+occlusion, then halos, then outlines, then lens and image effects (depth of field,
 bloom, fog, ...), then tone mapping, and finally `pygfx`' own anti-aliasing.
 That way a depth-of-field blur blurs the occlusion and the outlines along
 with everything else, and the anti-aliasing sees values that have already
@@ -542,6 +544,80 @@ other grazing surfaces from being outlined along their whole length.
     it applies to the whole rendered image (including overlay elements such
     as messages), and objects that don't write depth (e.g. meshes with a
     transparent alpha mode) are neither outlined nor occlude an outline.
+
+## Halos
+
+[`octarine.Viewer.set_halo`][] paints a band of color *behind* each object:
+on the background around its silhouette, and on whatever the object passes
+in front of. Unlike an [outline](#outlines), which is drawn astride the edge,
+a halo never covers the object itself.
+
+That difference matters most for thin objects such as neurons. On an object
+only a few pixels wide, half of an outline is most of the object, and its
+color disappears under the line. A halo leaves every pixel of the object
+alone and adds a border on the outside, so the object keeps its color,
+reads bolder, and stands out even when it is pale against a white
+background - which is exactly the situation in a figure that is going to
+be printed. Where two objects overlap, the halo lands on the one behind,
+which separates them and shows which one is in front.
+
+```python
+>>> v = oc.Viewer()
+>>> v.set_bgcolor('w')
+>>> v.add_mesh(mesh)
+
+>>> # Enable with default settings (a 2px black halo)
+>>> v.set_halo()
+
+>>> # Halos in each object's own color, darkened, with a soft edge
+>>> v.set_halo(color='auto', thickness=3, softness=0.5)
+
+>>> # Disable again
+>>> v.set_halo(False)
+```
+
+![white background](_static/effects_halo_before.png){ width="32%" }
+![halo](_static/effects_halo.png){ width="32%" }
+![halo with color="auto"](_static/effects_halo_auto.png){ width="32%" }
+
+The parameters:
+
+- `color`: color of the halo. Its alpha channel doubles as the strength of
+  the effect, so `"#0008"` gives a lighter halo. `"auto"` uses the color of
+  the object casting the halo, darkened: differently colored objects then
+  keep their identity instead of all getting the same black border. On a
+  dark background, a light halo (e.g. `"#fff"`) does the same job
+- `thickness`: width in physical pixels, at most 16; 1-3 is usually plenty
+- `softness`: 0 (the default) gives the halo a hard edge, 1 fades it out
+  from the object to its outer rim - more of a glow than a border
+- `depth_threshold`: how far in front of a surface another object has to
+  be for its halo to land on that surface, relative to the distance from
+  the camera. Raise it if halos show up inside a single object
+- `background_only`: draw the halo on the background only. In dense scenes
+  halos cast onto other objects can fill the gaps between them; this keeps
+  just the outer border
+- `debug`: render the halo as white on black
+
+Halos and outlines can be used together: the outline draws the creases
+within each object, the halo the border around it.
+
+!!! tip "Figures for print"
+
+    Thin, pale objects on white paper are where halos help the most. For a
+    figure, combine a halo with reasonably saturated colors and take the
+    screenshot with supersampling, e.g.
+    `v.screenshot('figure.png', supersample=4)`. The halo's thickness is
+    scaled with the supersampling, so it comes out the same width as on
+    screen - up to a limit of 16 pixels at the supersampled resolution, i.e.
+    at `supersample=4` halos wider than 4 px are capped (with a warning).
+
+!!! note
+
+    Like the outline, this is a screen-space effect: it applies to the whole
+    rendered image, and objects that don't write depth (e.g. meshes with a
+    transparent alpha mode) neither cast a halo nor receive one. Where two
+    objects intersect rather than one passing in front of the other, there
+    is no step in depth and hence no halo along the line where they meet.
 
 ## Depth of field
 

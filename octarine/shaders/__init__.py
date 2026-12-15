@@ -48,6 +48,7 @@ from .dof import DepthOfFieldPass  # noqa: E402
 from .depth import NormalizedDepthPass  # noqa: E402
 from .ao import AmbientOcclusionPass  # noqa: E402
 from .outline import OutlinePass  # noqa: E402
+from .halo import HaloPass  # noqa: E402
 from .tonemap import ToneMappingPass, TONEMAP_MODES  # noqa: E402
 from .environment import (  # noqa: E402
     ENVIRONMENT_PRESETS,
@@ -93,6 +94,7 @@ __all__ = [
     "NormalizedDepthPass",
     "AmbientOcclusionPass",
     "OutlinePass",
+    "HaloPass",
     "ToneMappingPass",
     "TONEMAP_MODES",
     "ENVIRONMENT_PRESETS",

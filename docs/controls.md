@@ -348,6 +348,7 @@ The control panel is organized into five tabs:
   (`screenshot_0001.png`, `screenshot_0002.png`, ...).
 - **Effects**: one collapsible section per effect - [shadows](#shadows),
   eye-dome lighting, [ambient occlusion](effects.md#ambient-occlusion),
+  [outlines](effects.md#outlines), [halos](effects.md#halos),
   [silhouette rendering](effects.md#silhouette-rendering),
   [subsurface scattering](effects.md#subsurface-scattering) and
   [depth of field](effects.md#depth-of-field). The checkbox switches an

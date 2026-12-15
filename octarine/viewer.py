@@ -59,6 +59,7 @@ EFFECT_CLASSES = {
     "depth": None,
     "ao": None,
     "outline": None,
+    "halo": None,
     "tonemap": None,
     "normal": NormalPass,
     "bloom": PhysicalBasedBloomPass,
@@ -69,14 +70,15 @@ EFFECT_CLASSES = {
 #
 #  0/1 - part of how the scene is shaded. These have to come before anything
 #        that moves pixels around, so that e.g. a depth-of-field blur blurs
-#        the occlusion and the outlines along with the image.
+#        the occlusion and the outlines along with the image. Halos go
+#        before outlines: where the two meet, the line should be on top.
 #    2 - the default: lens and image effects (depth of field, bloom, fog, ...)
 #    3 - tone mapping, which needs the finished high dynamic range image
 #    4 - anti-aliasing, which wants the tone mapped one: run on values that
 #        are still allowed to exceed white it smears highlights into their
 #        surroundings. pygfx adds its own AA pass at renderer creation, i.e.
 #        *before* everything else, so we move it to the end.
-EFFECT_STAGES = {"ao": 0, "outline": 1, "tonemap": 3}
+EFFECT_STAGES = {"ao": 0, "halo": 0.5, "outline": 1, "tonemap": 3}
 DEFAULT_EFFECT_STAGE = 2
 PPAA_EFFECT_STAGE = 4
 
@@ -90,6 +92,7 @@ PPAA_EFFECT_STAGE = 4
 # Keyed by class name so that we need not import every pass here.
 PIXEL_SCALED_EFFECT_PARAMS = {
     "OutlinePass": {"thickness": None},
+    "HaloPass": {"thickness": None},
     "AmbientOcclusionPass": {"blur": None},
     "DepthOfFieldPass": {
         "aperture": None,
@@ -597,6 +600,7 @@ class Viewer:
         self._ao_pass = None
         self._ao_auto_radius = True  # see `Viewer._update_ao_radius`
         self._outline_pass = None
+        self._halo_pass = None
         self._tonemap_pass = None
         # Image-based lighting; see `Viewer.set_environment`
         self._env_map = None
@@ -1846,6 +1850,11 @@ class Viewer:
                        Draws a line around silhouettes and along creases,
                        the way a technical illustration would. See also
                        `Viewer.set_outline`.
+                     - "halo"
+                       Paints a band of color behind objects - on the
+                       background and on whatever they pass in front of -
+                       without drawing over the objects themselves. See
+                       also `Viewer.set_halo`.
                      - "tonemap"
                        Compresses the rendered high dynamic range image into
                        what the display can show, so bright regions roll off
@@ -1900,6 +1909,19 @@ class Viewer:
                       - normal_threshold (default 0.3): how sharp a fold
                         counts as a crease; 0 outlines silhouettes only
                       - debug (default False): render the edges themselves
+                    - halo:
+                      - camera (default: the viewer's camera)
+                      - color (default "#000"): halo color, its alpha is the
+                        strength of the effect; "auto" uses each object's
+                        own color, darkened
+                      - thickness (default 2): width in physical pixels
+                      - softness (default 0): 0 = hard edge, 1 = fades out
+                        towards the rim
+                      - depth_threshold (default 0.02): relative step in
+                        depth a surface needs to receive a halo
+                      - background_only (default False): no halos on
+                        objects further back
+                      - debug (default False): render the halo itself
                     - tonemap:
                       - mode (default "aces"): "aces", "filmic", "reinhard"
                         or "none"
@@ -1941,6 +1963,11 @@ class Viewer:
 
             effect_cls = OutlinePass
             kwargs.setdefault("camera", self.camera)
+        elif effect == "halo":
+            from .shaders import HaloPass
+
+            effect_cls = HaloPass
+            kwargs.setdefault("camera", self.camera)
         elif effect == "tonemap":
             from .shaders import ToneMappingPass
 
@@ -1958,7 +1985,7 @@ class Viewer:
                 self.renderer.effect_passes = tuple(
                     e for e in self.renderer.effect_passes if e is not p
                 )
-                for attr in ("_ao_pass", "_outline_pass", "_tonemap_pass"):
+                for attr in ("_ao_pass", "_outline_pass", "_halo_pass", "_tonemap_pass"):
                     if p is getattr(self, attr, None):
                         setattr(self, attr, None)
                 self._render_stale = True
@@ -1977,6 +2004,8 @@ class Viewer:
                 self._ao_pass = p
             elif effect == "outline":
                 self._outline_pass = p
+            elif effect == "halo":
+                self._halo_pass = p
             elif effect == "tonemap":
                 self._tonemap_pass = p
         else:
@@ -1986,9 +2015,8 @@ class Viewer:
                     setattr(p, k, v)
                 else:
                     raise ValueError(f"Effect '{effect}' has no parameter '{k}'")
-            if effect == "ao":
-                # May have been switched off via `set_ambient_occlusion(False)`
-                p.enabled = True
+            # May have been switched off via e.g. `set_outline(False)`
+            p.enabled = True
 
         self._render_stale = True
 
@@ -4771,6 +4799,109 @@ class Viewer:
             self._outline_pass.normal_threshold = normal_threshold
             self._outline_pass.debug = debug
         self._outline_pass.enabled = True
+
+    @update_viewer(legend=False, bounds=False)
+    def set_halo(
+        self,
+        enabled=True,
+        *,
+        color="#000",
+        thickness=2.0,
+        softness=0.0,
+        depth_threshold=0.02,
+        background_only=False,
+        debug=False,
+    ):
+        """Paint a halo behind objects.
+
+        The halo is a band of color around each object's silhouette: on the
+        background, and on whatever the object passes in front of. Unlike an
+        outline (see `Viewer.set_outline`) it never draws over the object
+        itself, which makes it the better choice for thin objects such as
+        neurons: they keep all of their color, read bolder, and stand out
+        even when pale against a white background - e.g. in a figure that
+        is going to be printed. Where objects overlap, the halo lands on the
+        one behind and shows which is in front.
+
+        Note that this is a screen-space post-processing effect: it applies
+        to the entire rendered image, and objects that do not write depth
+        (e.g. meshes with a transparent alpha mode) neither cast a halo nor
+        receive one.
+
+        Parameters
+        ----------
+        enabled :   bool
+                    Use `viewer.set_halo(False)` to turn the effect off
+                    again.
+        color :     str | tuple | "auto"
+                    Color of the halo. Its alpha channel doubles as the
+                    strength of the effect, so e.g. "#0008" gives a lighter
+                    halo. "auto" uses the color of the object casting the
+                    halo, darkened - differently colored objects then keep
+                    their identity instead of all getting the same black
+                    border. On a dark background, a light halo (e.g. "#fff")
+                    does the same job.
+        thickness : float
+                    Width of the halo in physical pixels, at most 16. 1-3
+                    is usually plenty.
+        softness :  float
+                    0 (default) gives the halo a hard edge; 1 fades it out
+                    from the object to its outer rim, for a glow rather
+                    than a border.
+        depth_threshold : float
+                    How much further back a surface has to lie than the
+                    object in front of it to receive that object's halo,
+                    relative to its distance from the camera. Raise it if
+                    halos show up across the inside of a single object.
+        background_only : bool
+                    If True, draw the halo on the background only, not on
+                    objects further back. Useful in dense scenes, where
+                    halos cast onto each other fill the gaps between
+                    objects.
+        debug :     bool
+                    If True, render the halo as white on black instead of
+                    drawing it over the scene.
+
+        Examples
+        --------
+        >>> import octarine as oc
+        >>> v = oc.Viewer()
+        >>> v.set_bgcolor("w")
+        >>> v.set_halo()
+
+        Halos in each object's own (darkened) color, with a soft edge:
+
+        >>> v.set_halo(color="auto", thickness=3, softness=0.5)
+
+        """
+        if not enabled:
+            if self._halo_pass is not None:
+                self._halo_pass.enabled = False
+            return
+
+        from .shaders import HaloPass
+
+        if self._halo_pass is None:
+            self._halo_pass = HaloPass(
+                self.camera,
+                color=color,
+                thickness=thickness,
+                softness=softness,
+                depth_threshold=depth_threshold,
+                background_only=background_only,
+                debug=debug,
+            )
+            # Part of the shading, like the outlines: it belongs under a lens
+            # effect (and has to be blurred by it), not on top of it
+            self._add_effect_pass(self._halo_pass, EFFECT_STAGES["halo"])
+        else:
+            self._halo_pass.color = color
+            self._halo_pass.thickness = thickness
+            self._halo_pass.softness = softness
+            self._halo_pass.depth_threshold = depth_threshold
+            self._halo_pass.background_only = background_only
+            self._halo_pass.debug = debug
+        self._halo_pass.enabled = True
 
     @update_viewer(legend=False, bounds=False)
     def set_tonemapping(self, mode="aces", *, exposure=1.0, white_point=4.0):
