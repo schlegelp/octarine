@@ -213,6 +213,32 @@ if __name__ == "__main__":
         finalize(grab(v), window, text, name)
         v.close()
 
+    # Temporal accumulation: what it does best is detail thinner than a pixel
+    # - a fan of thin rods, seen from afar. Taken from the frames on screen
+    # (screenshots supersample instead, see `Viewer.screenshot`)
+    v = oc.Viewer(offscreen=True, size=(RW, RH), shadows=False)
+    v.set_bgcolor("w")
+    for i in range(12):
+        rod = tm.creation.cylinder(radius=0.006, height=3)
+        # Cylinders run along z, i.e. towards the camera: lay them flat
+        rod.apply_transform(tf.rotation_matrix(np.pi / 2, [1, 0, 0]))
+        rod.apply_transform(tf.rotation_matrix(0.15 + 0.12 * i, [0, 0, 1]))
+        rod.apply_translation([0.18 * i, 0, 0])
+        v.add_mesh(rod, color=["#1f77b4", "#ff7f0e", "#2ca02c"][i % 3])
+    v.set_view("XY")
+    v.renderer.pixel_ratio = 1
+    for _ in range(3):
+        v.canvas.draw()
+    before = np.asarray(v.renderer.snapshot())[..., :3]
+    v.set_accumulation(frames=16)
+    for _ in range(16):
+        v.canvas.draw()
+    after = np.asarray(v.renderer.snapshot())[..., :3]
+    full = (0, before.shape[0], 0, before.shape[1])
+    finalize(before, full, "single frame", "effects_accumulation_before")
+    finalize(after, full, "set_accumulation()", "effects_accumulation")
+    v.close()
+
     # Environment lighting: one tile per preset, plus the baseline. The
     # environment is shown as the background so that the lighting and the
     # backdrop agree, and tone mapped so the highlights do not just clip.

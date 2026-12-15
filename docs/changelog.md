@@ -29,6 +29,14 @@ on the Github repository.
   illumination that uses the same samples as the occlusion
   (see [Colour bleeding](effects.md#colour-bleeding))
 
+- temporal accumulation: new [`Viewer.set_accumulation`][octarine.Viewer.set_accumulation]
+  method (also `add_effect("accumulate")` and in the control panel) that shifts the camera by a
+  fraction of a pixel from frame to frame while nothing moves and averages the frames - smooth
+  edges, calm noise and continuous neurites even where they are thinner than a pixel, at no
+  extra cost per frame (see [Temporal accumulation](effects.md#temporal-accumulation))
+- the control panel's effect sections now follow changes made via the API while the panel is
+  open, and touching one of their controls no longer resets settings made via the API
+
 #### Changes
 - `add_effect` now switches an existing effect back on when it is called with new parameters,
   for every effect - previously only ambient occlusion was, so e.g. `set_outline(False)`

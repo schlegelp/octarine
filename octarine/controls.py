@@ -2506,6 +2506,60 @@ class Controls(AnimationControlsMixin, QtWidgets.QWidget):
         )
         self._effect_syncs["tonemap"] = sync_tonemap
 
+        # --- Temporal accumulation ---
+        accum_pass = self.viewer._accum_pass
+        self.accum_section = self.add_effect_section(
+            "Accumulation",
+            "While nothing moves, shift the camera by a fraction of a pixel "
+            "from frame to frame and average the frames: edges come out "
+            "smooth, thin structures such as neurites continuous, and noisy "
+            "effects calm - as in a supersampled screenshot.",
+            checked=accum_pass is not None and accum_pass.enabled,
+        )
+        self.accum_checkbox = self.accum_section.checkbox
+
+        def update_accum(frames):
+            if active("accumulate", self.accum_checkbox):
+                self._apply_effect(
+                    "accumulate", self.viewer.set_accumulation, frames=frames
+                )
+
+        self.accum_frames_slider = self.create_effect_slider(
+            "Frames",
+            min=2,
+            max=64,
+            step=1,
+            value=16,
+            parent_layout=self.accum_section.content_layout,
+            callback=lambda v: update_accum(int(v)),
+        )
+        self.accum_frames_slider.setToolTip(
+            "How many frames to average. More smooth noisy effects further, "
+            "but take longer to settle."
+        )
+        accum_widgets = (self.accum_frames_slider,)
+
+        connect_toggle(
+            "accumulate",
+            self.accum_checkbox,
+            accum_widgets,
+            on=lambda: self._apply_effect(
+                "accumulate",
+                self.viewer.set_accumulation,
+                frames=int(value(self.accum_frames_slider)),
+            ),
+            off=lambda: self._apply_effect(
+                "accumulate", self.viewer.set_accumulation, False
+            ),
+        )
+
+        def sync_accum():
+            p = self.viewer._accum_pass
+            if show_state(self.accum_checkbox, accum_widgets, p is not None and p.enabled):
+                self._show_value(self.accum_frames_slider, p.frames)
+
+        self._effect_syncs["accumulate"] = sync_accum
+
         # Show what is in place right now
         for name in self._effect_syncs:
             self.sync_effect(name)
@@ -2529,6 +2583,7 @@ class Controls(AnimationControlsMixin, QtWidgets.QWidget):
                 self.matcap_section,
                 self.dof_section,
                 self.tonemap_section,
+                self.accum_section,
             ):
                 section.setEnabled(False)
                 section.setToolTip(msg)

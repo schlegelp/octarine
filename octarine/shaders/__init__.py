@@ -49,6 +49,7 @@ from .depth import NormalizedDepthPass  # noqa: E402
 from .ao import AmbientOcclusionPass  # noqa: E402
 from .outline import OutlinePass  # noqa: E402
 from .halo import HaloPass, HALO_BEHIND  # noqa: E402
+from .accumulate import AccumulationPass  # noqa: E402
 from .hatching import HatchingPass, HATCHING_STYLES, HATCHING_TONES  # noqa: E402
 from .tonemap import ToneMappingPass, TONEMAP_MODES  # noqa: E402
 from .environment import (  # noqa: E402
@@ -96,6 +97,7 @@ __all__ = [
     "AmbientOcclusionPass",
     "OutlinePass",
     "HaloPass",
+    "AccumulationPass",
     "HALO_BEHIND",
     "HatchingPass",
     "HATCHING_STYLES",

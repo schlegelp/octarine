@@ -1185,6 +1185,181 @@ def test_set_matcap_cel_shading(scene_viewer):
     assert not np.allclose(smooth, _render(scene_viewer))
 
 
+# --- Temporal accumulation --------------------------------------------------
+
+
+def test_jitter_sequence():
+    from octarine.shaders.accumulate import jitter
+
+    assert jitter(0, 16) == (0.0, 0.0)  # the first frame is an ordinary one
+    shifts = [jitter(i, 16) for i in range(1, 16)]
+    assert all(-0.5 <= x < 0.5 and -0.5 <= y < 0.5 for x, y in shifts)
+    assert len(set(shifts)) == 15  # all different ...
+    assert jitter(16, 16) == jitter(1, 16)  # ... and then round again
+    assert jitter(5, 1) == (0.0, 0.0)  # one frame: nothing to average a shift
+
+
+def _thin_scene(**kwargs):
+    """Thin rods at an angle: detail narrower than a pixel."""
+    v = oc.Viewer(offscreen=True, size=(100, 100), shadows=False, **kwargs)
+    v.set_bgcolor("w")
+    for i in range(5):
+        rod = tm.creation.cylinder(radius=0.004, height=2)
+        # Cylinders run along z, i.e. towards the camera: lay them flat
+        rod.apply_transform(tm.transformations.rotation_matrix(np.pi / 2, [1, 0, 0]))
+        rod.apply_transform(tm.transformations.rotation_matrix(0.3 + 0.2 * i, [0, 0, 1]))
+        rod.apply_translation([0.15 * i, 0, 0])
+        v.add_mesh(rod, color="k")
+    v.set_view("XY")
+    v.renderer.pixel_ratio = 1
+    return v
+
+
+def _frame(v):
+    v.canvas.draw()  # one pass through the render loop
+    return np.asarray(v.renderer.snapshot())[..., :3].astype(float)
+
+
+def test_accumulation_smooths_thin_detail():
+    """Averaged frames must come out close to a supersampled screenshot."""
+    v = _thin_scene()
+    reference = np.asarray(
+        v.screenshot(filename=None, pixel_ratio=1, supersample=4, alpha=False)
+    )[..., :3].astype(float)
+    plain = _frame(v)
+    v.set_accumulation(frames=8)
+    for _ in range(8):
+        accumulated = _frame(v)
+    assert v._accum_pass.converged
+    near = reference.min(-1) < 250
+    error = lambda image: np.abs(image - reference)[near].mean()  # noqa: E731
+    assert error(accumulated) < 0.6 * error(plain)
+    # The shifts are for the render only: the camera itself is never touched
+    assert v.camera._view_offset is None
+    v.close()
+
+
+def test_accumulation_restarts(sphere_viewer):
+    """Anything that changes the picture must start the average over."""
+    v = sphere_viewer
+    v.set_accumulation(frames=4)
+    accum = v._accum_pass
+    for _ in range(6):
+        _frame(v)
+    assert accum.converged and accum.count == 4
+
+    v.camera.local.position = v.camera.local.position + np.array([0.01, 0, 0])
+    _frame(v)
+    assert accum.count == 1
+    for _ in range(4):
+        _frame(v)
+    v.set_colors("red")
+    _frame(v)
+    assert accum.count == 1
+
+
+def test_accumulation_reactive_settles(sphere_viewer):
+    """In reactive mode: draw until the average has settled, then sleep."""
+    v = sphere_viewer
+    v.render_trigger = "reactive"
+    v.set_accumulation(frames=8)
+    requests = []
+    v.canvas.request_draw = lambda *args: requests.append(1)
+
+    def frames_until_idle(limit=50):
+        n = 0
+        while requests and n < limit:
+            requests.clear()
+            v.canvas.draw()
+            n += 1
+        return n
+
+    requests.append(1)
+    assert frames_until_idle() == 8
+    assert frames_until_idle() == 0  # nothing changed: nothing drawn
+    v.set_colors("blue")
+    assert frames_until_idle() == 8
+
+
+def test_accumulation_leaves_screenshots_alone(sphere_viewer):
+    v = sphere_viewer
+
+    def shot():
+        return np.asarray(v.screenshot(filename=None, pixel_ratio=1, alpha=False))
+
+    before = shot()
+    v.set_accumulation()
+    for _ in range(5):
+        _frame(v)
+    assert np.array_equal(shot(), before)
+    # ... and the average simply goes on afterwards
+    _frame(v)
+    assert v._accumulating() is not None and v._accum_pass.count >= 1
+
+
+def test_accumulation_keeps_view_offset(sphere_viewer):
+    """A view offset set on the camera must survive, shifted only per frame."""
+    v = sphere_viewer
+    v.set_accumulation(frames=4)
+    v.camera.set_view_offset(400, 400, 100, 50, 200, 200)
+    seen = []
+    draw = v._draw_scene
+
+    def spy():
+        vo = v.camera._view_offset
+        seen.append((vo["x"], vo["y"], vo["width"]))
+        draw()
+
+    v._draw_scene = spy
+    for _ in range(3):
+        _frame(v)
+    assert seen[0] == (100, 50, 200)  # the first frame is not shifted ...
+    for x, y, w in seen[1:]:  # ... the others by less than a pixel
+        assert (x, y) != (100, 50) and abs(x - 100) < 1 and abs(y - 50) < 1
+        assert w == 200
+    vo = v.camera._view_offset  # ... and the offset is back after each frame
+    assert (vo["x"], vo["y"], vo["width"]) == (100, 50, 200)
+
+
+def test_accumulation_holds_autofocus(sphere_viewer):
+    """Shifted frames must not move a CPU-driven autofocus."""
+    v = sphere_viewer
+    v.set_depth_of_field(smooth=0.5)
+    v.set_accumulation(frames=4)
+    held = []
+    dof = v._dof_pass
+    step = dof._autofocus_step
+    dof._autofocus_step = lambda depth: (held.append(1), step(depth))
+    for _ in range(4):
+        _frame(v)
+    assert len(held) == 1  # only the first, unshifted frame looks
+    assert not dof.hold_focus  # ... and nothing is held between frames
+
+
+def test_accumulation_errors(viewer):
+    from octarine.shaders import AccumulationPass
+
+    with pytest.raises(ValueError, match="frames"):
+        AccumulationPass(frames=0)
+    viewer.set_accumulation(frames=8)
+    viewer.set_accumulation(False)
+    assert not viewer._accum_pass.enabled
+
+
+def test_gui_follows_accumulation(controls, scene_viewer):
+    v, c = scene_viewer, controls
+    v.set_accumulation(frames=32)
+    assert c.accum_checkbox.isChecked()
+    assert slider_value(c.accum_frames_slider) == 32
+    c.accum_frames_slider.setValue(slider_ticks(c.accum_frames_slider, 8))
+    assert v._accum_pass.frames == 8
+    c.accum_checkbox.setChecked(False)
+    assert not v._accum_pass.enabled
+    v.set_accumulation(frames=12)
+    assert c.accum_checkbox.isChecked()
+    assert slider_value(c.accum_frames_slider) == 12
+
+
 # --- Effect ordering --------------------------------------------------------
 
 
@@ -1196,6 +1371,7 @@ def test_effect_pass_order(viewer):
     viewer.set_halo()
     viewer.set_ambient_occlusion()
     viewer.set_hatching()
+    viewer.set_accumulation()
 
     names = [type(p).__name__ for p in viewer.renderer.effect_passes]
     order = [
@@ -1205,6 +1381,7 @@ def test_effect_pass_order(viewer):
         "OutlinePass",
         "DepthOfFieldPass",
         "ToneMappingPass",
+        "AccumulationPass",
     ]
     assert [n for n in names if n in order] == order
     # pygfx' anti-aliasing wants the tone mapped image, so it goes last
