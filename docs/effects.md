@@ -14,8 +14,9 @@ They roughly fall into three categories:
    [outlines](#outlines),
    [halos](#halos),
    [hatching and stippling](#hatching-and-stippling),
-   [depth of field](#depth-of-field) and
-   [tone mapping](#tone-mapping-and-exposure)
+   [depth of field](#depth-of-field),
+   [tone mapping](#tone-mapping-and-exposure) and
+   [temporal accumulation](#temporal-accumulation)
 
 Most of what follows requires `pygfx>=0.17` (which is what recent versions
 of `Octarine` install anyway).
@@ -390,12 +391,14 @@ Currently supported effects:
 | `"halo"`   | Paints a band of color behind objects, without drawing over them. See [below](#halos). | `color`, `thickness`, `softness`, `depth_threshold`, `behind`, `debug` |
 | `"hatching"` | Redraws the shading with lines or dots that get denser the darker the surface. See [below](#hatching-and-stippling). | `style`, `color`, `spacing`, `angle`, `density`, `tone`, `fill` |
 | `"tonemap"` | Compresses the high dynamic range image into what the display can show; also the exposure control. See [below](#tone-mapping-and-exposure). | `mode`, `exposure`, `white_point` |
+| `"accumulate"` | Averages frames over time while nothing moves. See [below](#temporal-accumulation). | `frames` |
 | `"normal"` | Renders normals reconstructed from the depth buffer.           | - |
 | `"bloom"`  | Physically-based bloom: makes bright regions glow.             | `bloom_strength`, `max_mip_levels`, `filter_radius`, `use_karis_average` |
 
 Passes run in a fixed order, whatever order you switch them on in: ambient
 occlusion, then hatching, then halos, then outlines, then lens and image effects (depth of field,
-bloom, fog, ...), then tone mapping, and finally `pygfx`' own anti-aliasing.
+bloom, fog, ...), then tone mapping, then temporal accumulation, and finally
+`pygfx`' own anti-aliasing.
 That way a depth-of-field blur blurs the occlusion and the outlines along
 with everything else, and the anti-aliasing sees values that have already
 been brought into range.
@@ -875,6 +878,49 @@ image overall.
     Tone mapping runs last - after effects such as bloom, which want the
     untouched high dynamic range values, and before `pygfx`' own
     anti-aliasing and gamma handling, which want display-referred ones.
+
+## Temporal accumulation
+
+Every frame samples each pixel at a single point, its center. That is what
+leaves edges jagged, effects such as ambient occlusion grainy - and, most
+visibly for neurons, breaks neurites thinner than a pixel up into dashes:
+whether a stretch of neurite shows up depends on whether it happens to cross
+a pixel center. [`octarine.Viewer.set_accumulation`][] does what games do
+about it. While nothing moves, it shifts the camera by a fraction of a pixel
+from one frame to the next and averages the frames, so that within a fraction
+of a second the image converges to what supersampling would give - at no
+extra cost per frame:
+
+```python
+>>> v = oc.Viewer()
+>>> v.add_mesh(neuron)
+>>> v.set_accumulation()
+
+>>> # Average more frames: calmer noise, but a longer wait
+>>> v.set_accumulation(frames=32)
+
+>>> # Disable again
+>>> v.set_accumulation(False)
+```
+
+![single frame](_static/effects_accumulation_before.png){ width="49%" }
+![accumulated](_static/effects_accumulation.png){ width="49%" }
+
+Anything that changes the picture - moving the camera, changing an object -
+starts the average over, so while you interact you see ordinary frames and
+the image sharpens up once you stop. With the "reactive" render trigger (see
+[`render_trigger`][octarine.Viewer.render_trigger]), the viewer keeps
+drawing after a change until the average has settled (`frames` frames) and
+then goes back to sleep.
+
+!!! note
+
+    Screenshots are not affected: they are rendered at a higher resolution
+    to begin with, as set by `supersample` (see
+    [`screenshot`][octarine.Viewer.screenshot]), which gives the same
+    result in one go. Edges of larger objects are already smoothed by
+    `pygfx`' own anti-aliasing on every frame; accumulation makes the
+    biggest difference to detail thinner than a pixel and to noisy effects.
 
 ## Effects in the GUI
 

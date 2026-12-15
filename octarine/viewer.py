@@ -63,6 +63,7 @@ EFFECT_CLASSES = {
     "halo": None,
     "hatching": None,
     "tonemap": None,
+    "accumulate": None,
     "normal": NormalPass,
     "bloom": PhysicalBasedBloomPass,
 }
@@ -78,6 +79,8 @@ EFFECT_CLASSES = {
 #        go before outlines: where the two meet, the line should be on top.
 #    2 - the default: lens and image effects (depth of field, bloom, fog, ...)
 #    3 - tone mapping, which needs the finished high dynamic range image
+#  3.5 - temporal accumulation, which averages finished frames (and whose
+#        shifted frames make up for the anti-aliasing below)
 #    4 - anti-aliasing, which wants the tone mapped one: run on values that
 #        are still allowed to exceed white it smears highlights into their
 #        surroundings. pygfx adds its own AA pass at renderer creation, i.e.
@@ -91,9 +94,17 @@ EFFECT_ATTRS = {
     "hatching": "_hatching_pass",
     "tonemap": "_tonemap_pass",
     "edl": "_edl_pass",
+    "accumulate": "_accum_pass",
 }
 
-EFFECT_STAGES = {"ao": 0, "hatching": 0.25, "halo": 0.5, "outline": 1, "tonemap": 3}
+EFFECT_STAGES = {
+    "ao": 0,
+    "hatching": 0.25,
+    "halo": 0.5,
+    "outline": 1,
+    "tonemap": 3,
+    "accumulate": 3.5,
+}
 DEFAULT_EFFECT_STAGE = 2
 
 PPAA_EFFECT_STAGE = 4
@@ -656,6 +667,8 @@ class Viewer:
         self._halo_pass = None
         self._hatching_pass = None
         self._edl_pass = None
+        self._accum_pass = None
+        self._accum_sig = None  # the camera the average was started for
         self._tonemap_pass = None
         # Image-based lighting; see `Viewer.set_environment`
         self._env_map = None
@@ -776,7 +789,14 @@ class Viewer:
         else:
             render = rm != "active_window" or self._window_is_active()
 
+        # Temporal accumulation keeps rendering until its average has settled
+        accum = self._accumulating()
+        if accum is not None and rm == "reactive" and not accum.converged:
+            render = True
+
         if render:
+            if accum is not None:
+                self._prepare_accumulation(accum, sig_before)
             # The headlight follows the camera but is not parented to it, so it
             # has to be re-aimed whenever we've moved (see `_update_headlight`)
             if self._headlight_enabled:
@@ -799,6 +819,11 @@ class Viewer:
                 if self.transform_gizmo:
                     self.renderer.render(self.transform_gizmo, self.camera, flush=False)
                 self.renderer.render(self.overlay_scene, self.overlay_camera)
+
+            if accum is not None:
+                # The shift is for this one frame only: nothing else may
+                # ever see the camera off center
+                self.camera.clear_view_offset()
 
             # Set stale to False - unless the camera moved while we rendered,
             # in which case this frame is already out of date again. pygfx'
@@ -996,6 +1021,36 @@ class Viewer:
         """
         if self._render_trigger != "reactive" or self._has_active_animations():
             self._request_draw()
+        elif (accum := self._accumulating()) is not None and not accum.converged:
+            self._request_draw()  # the average is still settling
+
+    def _accumulating(self):
+        """The temporal accumulation pass, if it is in use right now."""
+        accum = self._accum_pass
+        if accum is None or not accum.enabled or accum.bypass:
+            return None
+        return accum
+
+    def _prepare_accumulation(self, accum, sig=None):
+        """Restart the average if anything changed, and shift the camera.
+
+        Anything that changes the picture flags the scene as stale, and a
+        moved camera shows in its fingerprint; either means the average so
+        far is of a different image. See `octarine.shaders.accumulate`.
+        """
+        from .shaders.accumulate import jitter
+
+        sig = self._camera_sig() if sig is None else sig
+        if self._render_stale or sig != self._accum_sig:
+            accum.reset()
+        self._accum_sig = sig
+
+        # The shift, from pixels to logical units as the camera wants them
+        jx, jy = jitter(accum.index, accum.frames)
+        if jx or jy:
+            w, h = self.renderer.logical_size
+            pr = self.renderer.pixel_ratio
+            self.camera.set_view_offset(w, h, jx / pr, jy / pr, w, h)
 
     def _has_active_animations(self):
         """Whether any animation needs frames to keep coming on its own."""
@@ -2058,6 +2113,10 @@ class Viewer:
 
             effect_cls = HatchingPass
             kwargs.setdefault("camera", self.camera)
+        elif effect == "accumulate":
+            from .shaders import AccumulationPass
+
+            effect_cls = AccumulationPass
         elif effect == "tonemap":
             from .shaders import ToneMappingPass
 
@@ -5165,6 +5224,58 @@ class Viewer:
         self._hatching_pass.enabled = True
 
     @update_viewer(legend=False, bounds=False)
+    @syncs_controls("accumulate")
+    def set_accumulation(self, enabled=True, *, frames=16):
+        """Average frames over time while nothing moves (temporal accumulation).
+
+        Each frame samples every pixel at its center only, which is what
+        leaves edges jagged and effects such as ambient occlusion grainy. With
+        this on, the camera is shifted by a fraction of a pixel from one frame
+        to the next and the frames are averaged: as long as nothing changes,
+        the image converges to what supersampling would give - smooth edges,
+        calmer noise - at no extra cost per frame. Anything that changes the
+        picture (moving the camera, changing an object) starts the average
+        over, so while you interact you see ordinary frames.
+
+        With the "reactive" render trigger (see `Viewer.render_trigger`) the
+        viewer keeps drawing after a change until the average has settled -
+        `frames` frames - and then goes back to sleep. Screenshots are not
+        affected: they are supersampled to their own spec (see
+        `Viewer.screenshot`).
+
+        Parameters
+        ----------
+        enabled :   bool
+                    Use `viewer.set_accumulation(False)` to turn it off again.
+        frames :    int
+                    How many frames to average; the image stops improving
+                    after that many. 16 removes nearly all jagged edges and
+                    most of the noise; more helps noisy effects further, at
+                    the price of a longer wait for the final image.
+
+        Examples
+        --------
+        >>> import octarine as oc
+        >>> v = oc.Viewer()
+        >>> v.set_accumulation()
+
+        """
+        if not enabled:
+            if self._accum_pass is not None:
+                self._accum_pass.enabled = False
+            return
+
+        from .shaders import AccumulationPass
+
+        if self._accum_pass is None:
+            self._accum_pass = AccumulationPass(frames=frames)
+            self._add_effect_pass(self._accum_pass, EFFECT_STAGES["accumulate"])
+        else:
+            self._accum_pass.frames = frames
+            self._accum_pass.reset()
+        self._accum_pass.enabled = True
+
+    @update_viewer(legend=False, bounds=False)
     @syncs_controls("tonemap")
     def set_tonemapping(self, mode="aces", *, exposure=1.0, white_point=4.0):
         """Set tone mapping (and exposure) for the viewer.
@@ -5637,6 +5748,12 @@ class Viewer:
         trigger = self._render_trigger
         self._render_trigger = "continuous"
 
+        # A screenshot is one frame, supersampled to its own spec: averaging
+        # it with the frames on screen (of another size, too) makes no sense
+        accum = self._accum_pass
+        if accum is not None:
+            accum.bypass = True
+
         try:
             self.renderer.pixel_ratio = out_ratio * supersample
             if supersample > 1:
@@ -5657,6 +5774,8 @@ class Viewer:
             for effect_pass, param, value in scaled:
                 setattr(effect_pass, param, value)
             self.renderer._pixel_scale, self.renderer._pixel_ratio = opr
+            if accum is not None:
+                accum.bypass = False  # ... which also restarts the average
             if alpha:
                 self._background.visible = vis
             if size:

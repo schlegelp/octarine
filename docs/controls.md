@@ -351,8 +351,9 @@ The control panel is organized into five tabs:
   [outlines](effects.md#outlines), [halos](effects.md#halos),
   [hatching](effects.md#hatching-and-stippling),
   [silhouette rendering](effects.md#silhouette-rendering),
-  [subsurface scattering](effects.md#subsurface-scattering) and
-  [depth of field](effects.md#depth-of-field). The checkbox switches an
+  [subsurface scattering](effects.md#subsurface-scattering),
+  [depth of field](effects.md#depth-of-field) and
+  [temporal accumulation](effects.md#temporal-accumulation). The checkbox switches an
   effect on, the arrow next to it expands its parameters - see
   [Effects & Shading](effects.md).
 - **Animation**: set up an orbit around the scene (or around the objects

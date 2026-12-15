@@ -26,7 +26,7 @@ Why another 3D viewer? There are plenty options out there:
   voxels, including run-length encoded ones) - see [Adding Objects](https://schlegelp.github.io/octarine/objects/)
 - **Looks good out of the box**: shadows, ambient occlusion and a light that follows the camera
   are on by default; environment lighting, matcaps, outlines, halos, hatching, silhouettes, subsurface scattering,
-  depth of field, tone mapping and gradient backgrounds are one call away - see
+  depth of field, tone mapping, temporal accumulation and gradient backgrounds are one call away - see
   [Effects & Shading](https://schlegelp.github.io/octarine/effects/)
 - **Animations**: orbit, fly between views and zoom, then play it in the viewer or render it to
   `.mp4`, `.gif` or PNGs - see [Animations](https://schlegelp.github.io/octarine/animations/)
