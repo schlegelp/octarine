@@ -45,7 +45,7 @@ def jitter(i, frames):
     biggest gap left by the ones before - centered on the pixel and cycling
     through `frames` of them.
     """
-    if i == 0:
+    if i == 0 or frames < 2:
         return 0.0, 0.0
     k = (i - 1) % max(frames - 1, 1) + 1
     return _halton(k, 2) - 0.5, _halton(k, 3) - 0.5

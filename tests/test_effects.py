@@ -1196,6 +1196,7 @@ def test_jitter_sequence():
     assert all(-0.5 <= x < 0.5 and -0.5 <= y < 0.5 for x, y in shifts)
     assert len(set(shifts)) == 15  # all different ...
     assert jitter(16, 16) == jitter(1, 16)  # ... and then round again
+    assert jitter(5, 1) == (0.0, 0.0)  # one frame: nothing to average a shift
 
 
 def _thin_scene(**kwargs):
@@ -1294,6 +1295,45 @@ def test_accumulation_leaves_screenshots_alone(sphere_viewer):
     # ... and the average simply goes on afterwards
     _frame(v)
     assert v._accumulating() is not None and v._accum_pass.count >= 1
+
+
+def test_accumulation_keeps_view_offset(sphere_viewer):
+    """A view offset set on the camera must survive, shifted only per frame."""
+    v = sphere_viewer
+    v.set_accumulation(frames=4)
+    v.camera.set_view_offset(400, 400, 100, 50, 200, 200)
+    seen = []
+    draw = v._draw_scene
+
+    def spy():
+        vo = v.camera._view_offset
+        seen.append((vo["x"], vo["y"], vo["width"]))
+        draw()
+
+    v._draw_scene = spy
+    for _ in range(3):
+        _frame(v)
+    assert seen[0] == (100, 50, 200)  # the first frame is not shifted ...
+    for x, y, w in seen[1:]:  # ... the others by less than a pixel
+        assert (x, y) != (100, 50) and abs(x - 100) < 1 and abs(y - 50) < 1
+        assert w == 200
+    vo = v.camera._view_offset  # ... and the offset is back after each frame
+    assert (vo["x"], vo["y"], vo["width"]) == (100, 50, 200)
+
+
+def test_accumulation_holds_autofocus(sphere_viewer):
+    """Shifted frames must not move a CPU-driven autofocus."""
+    v = sphere_viewer
+    v.set_depth_of_field(smooth=0.5)
+    v.set_accumulation(frames=4)
+    held = []
+    dof = v._dof_pass
+    step = dof._autofocus_step
+    dof._autofocus_step = lambda depth: (held.append(1), step(depth))
+    for _ in range(4):
+        _frame(v)
+    assert len(held) == 1  # only the first, unshifted frame looks
+    assert not dof.hold_focus  # ... and nothing is held between frames
 
 
 def test_accumulation_errors(viewer):

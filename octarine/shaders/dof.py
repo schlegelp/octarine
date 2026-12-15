@@ -317,6 +317,10 @@ class DepthOfFieldPass(EffectPass):
         self._smooth_settled = True
         self._smooth_last_t = None
         self._autofocus_point_view = None  # view-space target point
+        # If True, CPU-driven autofocus keeps its current focus rather than
+        # looking again: temporal accumulation sets this on the frames it
+        # shifts, which would otherwise make the focus jump at edges
+        self.hold_focus = False
 
     @property
     def focus(self):
@@ -540,7 +544,9 @@ class DepthOfFieldPass(EffectPass):
             self._smooth_settled = True
             self._autofocus_point_view = None
         elif self.smooth > 0 or self.snap_radius > 0:
-            self._autofocus_step(depth_tex)
+            # With `hold_focus`, keep the focus found on an earlier frame
+            if not (self.hold_focus and self._smooth_value is not None):
+                self._autofocus_step(depth_tex)
         else:
             self._uniform_data["autofocus"] = 1.0
             self._smooth_value = None

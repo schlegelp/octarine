@@ -915,10 +915,10 @@ then goes back to sleep.
 
 !!! note
 
-    Screenshots are not affected: they are rendered at a higher resolution
-    to begin with, as set by `supersample` (see
-    [`screenshot`][octarine.Viewer.screenshot]), which gives the same
-    result in one go. Edges of larger objects are already smoothed by
+    Screenshots don't use the average: they are rendered at a higher
+    resolution instead, as set by `supersample` (2 by default, see
+    [`screenshot`][octarine.Viewer.screenshot]). For detail thinner than a
+    pixel, use `supersample=4` to match what accumulation shows on screen. Edges of larger objects are already smoothed by
     `pygfx`' own anti-aliasing on every frame; accumulation makes the
     biggest difference to detail thinner than a pixel and to noisy effects.
 

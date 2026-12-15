@@ -240,6 +240,9 @@ def update_viewer(legend=True, bounds=True):
     return outer
 
 
+# The arguments of pygfx' `Camera.set_view_offset`, as kept in `_view_offset`
+_VIEW_OFFSET_ARGS = ("full_width", "full_height", "x", "y", "width", "height")
+
 # Alpha modes that already draw an opaque color opaquely, so that writing
 # "solid" over one of them changes nothing about how it renders.
 _OPAQUE_ALPHA_MODES = ("auto", "opaque", "solid")
@@ -793,35 +796,29 @@ class Viewer:
             render = True
 
         if render:
-            if accum is not None:
-                self._prepare_accumulation(accum, sig_before)
             # The headlight follows the camera but is not parented to it, so it
             # has to be re-aimed whenever we've moved (see `_update_headlight`)
             if self._headlight_enabled:
                 self._update_headlight()
 
-            # Now render the scene
-            if self._show_fps:
-                with self.stats:
-                    self.renderer.render(self.scene, self.camera, flush=False)
-                    if self.transform_gizmo:
-                        self.renderer.render(
-                            self.transform_gizmo, self.camera, flush=False
-                        )
-                    self.renderer.render(
-                        self.overlay_scene, self.overlay_camera, flush=False
-                    )
-                self.stats.render()
+            if accum is None:
+                self._draw_scene()
             else:
-                self.renderer.render(self.scene, self.camera, flush=False)
-                if self.transform_gizmo:
-                    self.renderer.render(self.transform_gizmo, self.camera, flush=False)
-                self.renderer.render(self.overlay_scene, self.overlay_camera)
-
-            if accum is not None:
                 # The shift is for this one frame only: nothing else may
                 # ever see the camera off center
-                self.camera.clear_view_offset()
+                offset = self.camera._view_offset
+                if offset is not None:  # minus what pygfx derives from it
+                    offset = {k: offset[k] for k in _VIEW_OFFSET_ARGS}
+                self._prepare_accumulation(accum, sig_before, offset)
+                try:
+                    self._draw_scene()
+                finally:
+                    if getattr(self, "_dof_pass", None) is not None:
+                        self._dof_pass.hold_focus = False
+                    if offset is None:
+                        self.camera.clear_view_offset()
+                    else:
+                        self.camera.set_view_offset(**offset)
 
             # Set stale to False - unless the camera moved while we rendered,
             # in which case this frame is already out of date again. pygfx'
@@ -848,6 +845,25 @@ class Viewer:
                         viewer._render_stale = True
 
         self._request_next_frame()
+
+    def _draw_scene(self):
+        """Render the scene, gizmo and overlay for one frame."""
+        if self._show_fps:
+            with self.stats:
+                self.renderer.render(self.scene, self.camera, flush=False)
+                if self.transform_gizmo:
+                    self.renderer.render(
+                        self.transform_gizmo, self.camera, flush=False
+                    )
+                self.renderer.render(
+                    self.overlay_scene, self.overlay_camera, flush=False
+                )
+            self.stats.render()
+        else:
+            self.renderer.render(self.scene, self.camera, flush=False)
+            if self.transform_gizmo:
+                self.renderer.render(self.transform_gizmo, self.camera, flush=False)
+            self.renderer.render(self.overlay_scene, self.overlay_camera)
 
     def _window_is_active(self):
         """Whether the canvas' window currently has the focus.
@@ -1035,22 +1051,38 @@ class Viewer:
         accum = self._accumulating()
         return accum is not None and not accum.converged
 
-    def _prepare_accumulation(self, accum, sig):
+    def _prepare_accumulation(self, accum, sig, offset=None):
         """Restart the average if anything changed, and shift the camera.
 
         Anything that changes the picture flags the scene as stale, and a
         moved camera shows in its fingerprint; either means the average so
         far is of a different image. See `octarine.shaders.accumulate`.
+
+        `offset` is a view offset already set on the camera (see pygfx'
+        `Camera.set_view_offset`), which the shift is added to.
         """
         if self._render_stale or sig != self._last_camera_sig:
             accum.reset()
 
-        # The shift, from pixels to logical units as the camera wants them
         jx, jy = accum.offset()
-        if jx or jy:
-            w, h = self.renderer.logical_size
-            pr = self.renderer.pixel_ratio
-            self.camera.set_view_offset(w, h, jx / pr, jy / pr, w, h)
+        dof = getattr(self, "_dof_pass", None)
+        if dof is not None:
+            # Autofocus must not chase the shift (see `DepthOfFieldPass`)
+            dof.hold_focus = bool(jx or jy)
+        if not (jx or jy):
+            return
+
+        # The shift, from pixels to the units of the (sub-)view
+        w, h = self.renderer.logical_size
+        pr = self.renderer.pixel_ratio
+        vo = offset or dict(full_width=w, full_height=h, x=0, y=0, width=w, height=h)
+        self.camera.set_view_offset(
+            **dict(
+                vo,
+                x=vo["x"] + jx / pr * vo["width"] / w,
+                y=vo["y"] + jy / pr * vo["height"] / h,
+            )
+        )
 
     def _has_active_animations(self):
         """Whether any animation needs frames to keep coming on its own."""
@@ -1976,6 +2008,11 @@ class Viewer:
                        what the display can show, so bright regions roll off
                        instead of clipping to white; also provides the
                        exposure control. See also `Viewer.set_tonemapping`.
+                     - "accumulate"
+                       Temporal accumulation: while nothing changes, averages
+                       frames rendered with sub-pixel camera shifts, which
+                       smooths detail thinner than a pixel. See also
+                       `Viewer.set_accumulation`.
                      - "normal"
                        Renders normals reconstructed from the depth buffer.
                      - "bloom"
@@ -2065,6 +2102,8 @@ class Viewer:
                         tone mapping curve is applied
                       - white_point (default 4): input value that maps to
                         white ("reinhard" and "filmic" only)
+                    - accumulate:
+                      - frames (default 16): how many frames to average
                     - normal: no parameters
                     - bloom:
                       - bloom_strength (default 0.04): strength of the bloom
@@ -5239,9 +5278,9 @@ class Viewer:
 
         With the "reactive" render trigger (see `Viewer.render_trigger`) the
         viewer keeps drawing after a change until the average has settled -
-        `frames` frames - and then goes back to sleep. Screenshots are not
-        affected: they are supersampled to their own spec (see
-        `Viewer.screenshot`).
+        `frames` frames - and then goes back to sleep. Screenshots don't use
+        the average: they are supersampled instead (see `Viewer.screenshot`;
+        use `supersample=4` for detail thinner than a pixel).
 
         Parameters
         ----------
