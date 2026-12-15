@@ -157,6 +157,13 @@ typically employed via the respective [octarine.Viewer][] methods
        - "!^_"
        - "^__init__$"
 
+::: octarine.shaders.HatchingPass
+    options:
+      show_root_heading: true
+      filters:
+       - "!^_"
+       - "^__init__$"
+
 ::: octarine.shaders.ToneMappingPass
     options:
       show_root_heading: true

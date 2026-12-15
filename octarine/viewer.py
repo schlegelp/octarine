@@ -60,6 +60,7 @@ EFFECT_CLASSES = {
     "ao": None,
     "outline": None,
     "halo": None,
+    "hatching": None,
     "tonemap": None,
     "normal": NormalPass,
     "bloom": PhysicalBasedBloomPass,
@@ -70,15 +71,27 @@ EFFECT_CLASSES = {
 #
 #  0/1 - part of how the scene is shaded. These have to come before anything
 #        that moves pixels around, so that e.g. a depth-of-field blur blurs
-#        the occlusion and the outlines along with the image. Halos go
-#        before outlines: where the two meet, the line should be on top.
+#        the occlusion and the outlines along with the image. Hatching
+#        comes after ambient occlusion (so that creases get more ink) but
+#        before halos and outlines, which should not be hatched over. Halos
+#        go before outlines: where the two meet, the line should be on top.
 #    2 - the default: lens and image effects (depth of field, bloom, fog, ...)
 #    3 - tone mapping, which needs the finished high dynamic range image
 #    4 - anti-aliasing, which wants the tone mapped one: run on values that
 #        are still allowed to exceed white it smears highlights into their
 #        surroundings. pygfx adds its own AA pass at renderer creation, i.e.
 #        *before* everything else, so we move it to the end.
-EFFECT_STAGES = {"ao": 0, "halo": 0.5, "outline": 1, "tonemap": 3}
+# The viewer attribute holding each of octarine's own passes, so that the
+# dedicated `set_*` methods and `add_effect` work on the same pass
+EFFECT_ATTRS = {
+    "ao": "_ao_pass",
+    "outline": "_outline_pass",
+    "halo": "_halo_pass",
+    "hatching": "_hatching_pass",
+    "tonemap": "_tonemap_pass",
+}
+
+EFFECT_STAGES = {"ao": 0, "hatching": 0.25, "halo": 0.5, "outline": 1, "tonemap": 3}
 DEFAULT_EFFECT_STAGE = 2
 PPAA_EFFECT_STAGE = 4
 
@@ -93,6 +106,7 @@ PPAA_EFFECT_STAGE = 4
 PIXEL_SCALED_EFFECT_PARAMS = {
     "OutlinePass": {"thickness": None},
     "HaloPass": {"thickness": None},
+    "HatchingPass": {"spacing": None},
     "AmbientOcclusionPass": {"blur": None},
     "DepthOfFieldPass": {
         "aperture": None,
@@ -601,6 +615,7 @@ class Viewer:
         self._ao_auto_radius = True  # see `Viewer._update_ao_radius`
         self._outline_pass = None
         self._halo_pass = None
+        self._hatching_pass = None
         self._tonemap_pass = None
         # Image-based lighting; see `Viewer.set_environment`
         self._env_map = None
@@ -1855,6 +1870,10 @@ class Viewer:
                        background and on whatever they pass in front of -
                        without drawing over the objects themselves. See
                        also `Viewer.set_halo`.
+                     - "hatching"
+                       Redraws the shading of objects with lines (hatching)
+                       or dots (stippling) that get denser the darker the
+                       surface. See also `Viewer.set_hatching`.
                      - "tonemap"
                        Compresses the rendered high dynamic range image into
                        what the display can show, so bright regions roll off
@@ -1922,6 +1941,21 @@ class Viewer:
                       - background_only (default False): no halos on
                         objects further back
                       - debug (default False): render the halo itself
+                    - hatching:
+                      - camera (default: the viewer's camera)
+                      - style (default "lines"): "lines" or "dots"
+                      - color (default "#000"): ink color; its alpha is the
+                        strength of the effect
+                      - spacing (default 6): distance between lines or dots
+                        in physical pixels
+                      - angle (default 45): direction of the lines in
+                        degrees
+                      - density (default 1): how much ink a given darkness
+                        gets
+                      - tone (default "image"): take the darkness from the
+                        image ("image") or from a fixed light ("light")
+                      - fill (default None): color that replaces the
+                        objects' own, e.g. "white" for ink only
                     - tonemap:
                       - mode (default "aces"): "aces", "filmic", "reinhard"
                         or "none"
@@ -1968,6 +2002,11 @@ class Viewer:
 
             effect_cls = HaloPass
             kwargs.setdefault("camera", self.camera)
+        elif effect == "hatching":
+            from .shaders import HatchingPass
+
+            effect_cls = HatchingPass
+            kwargs.setdefault("camera", self.camera)
         elif effect == "tonemap":
             from .shaders import ToneMappingPass
 
@@ -1985,7 +2024,7 @@ class Viewer:
                 self.renderer.effect_passes = tuple(
                     e for e in self.renderer.effect_passes if e is not p
                 )
-                for attr in ("_ao_pass", "_outline_pass", "_halo_pass", "_tonemap_pass"):
+                for attr in EFFECT_ATTRS.values():
                     if p is getattr(self, attr, None):
                         setattr(self, attr, None)
                 self._render_stale = True
@@ -2000,14 +2039,8 @@ class Viewer:
             self._add_effect_pass(p, EFFECT_STAGES.get(effect, DEFAULT_EFFECT_STAGE))
             # Keep the dedicated `set_*` methods and `add_effect` on the same
             # pass instead of each adding one of their own
-            if effect == "ao":
-                self._ao_pass = p
-            elif effect == "outline":
-                self._outline_pass = p
-            elif effect == "halo":
-                self._halo_pass = p
-            elif effect == "tonemap":
-                self._tonemap_pass = p
+            if effect in EFFECT_ATTRS:
+                setattr(self, EFFECT_ATTRS[effect], p)
         else:
             # Update parameters
             for k, v in kwargs.items():
@@ -4902,6 +4935,108 @@ class Viewer:
             self._halo_pass.background_only = background_only
             self._halo_pass.debug = debug
         self._halo_pass.enabled = True
+
+    @update_viewer(legend=False, bounds=False)
+    def set_hatching(
+        self,
+        enabled=True,
+        *,
+        style="lines",
+        color="#000",
+        spacing=6.0,
+        angle=45.0,
+        density=1.0,
+        tone="image",
+        fill=None,
+    ):
+        """Shade objects with hatching or stippling.
+
+        Redraws the shading of objects the way a pen-and-ink illustration
+        would: with parallel lines (hatching) or dots (stippling) that get
+        denser the darker the surface. This keeps the shape of large, pale
+        meshes - e.g. brain regions - readable in print, even in black and
+        white. It does little for thin objects such as neurites, which are
+        too narrow to show a pattern.
+
+        Note that this is a screen-space post-processing effect: the pattern
+        is fixed to the screen rather than to the surface (fine for still
+        images, less so for animations), and only objects that write depth
+        are hatched - the background and meshes with a transparent alpha
+        mode are left alone.
+
+        Parameters
+        ----------
+        enabled :   bool
+                    Use `viewer.set_hatching(False)` to turn the effect off
+                    again.
+        style :     "lines" | "dots"
+                    "lines" draws hatching, with a second set of lines at
+                    right angles in the shadows (cross-hatching) and a third
+                    in the deepest ones. "dots" draws stippling.
+        color :     str | tuple
+                    Color of the ink. Its alpha channel doubles as the
+                    strength of the effect, so e.g. "#0008" gives lighter
+                    strokes.
+        spacing :   float
+                    Distance between lines (or dots) in physical pixels, at
+                    least 2. Line widths and dot sizes scale with it.
+        angle :     float
+                    Direction of the lines in degrees, counter-clockwise
+                    from horizontal. Ignored for "dots".
+        density :   float
+                    Scales how much ink a given darkness gets: below 1 for
+                    lighter, above 1 for heavier shading.
+        tone :      "image" | "light"
+                    Where the darkness comes from. "image" uses the
+                    brightness of the rendered image, so the strokes follow
+                    the scene's lights - but also its colors: dark objects
+                    get more ink even where they are lit. "light" uses a
+                    fixed light from the top left of the view instead, which
+                    only depends on the shape.
+        fill :      None | str | tuple
+                    None (default) draws the strokes over the objects' own
+                    colors. A color replaces them, e.g. `fill="white"` for a
+                    drawing in black ink only.
+
+        Examples
+        --------
+        >>> import octarine as oc
+        >>> v = oc.Viewer()
+        >>> v.set_bgcolor("w")
+        >>> v.set_hatching()
+
+        Black stippling on white, for a figure in black and white:
+
+        >>> v.set_hatching(style="dots", fill="white")
+
+        """
+        if not enabled:
+            if self._hatching_pass is not None:
+                self._hatching_pass.enabled = False
+            return
+
+        from .shaders import HatchingPass
+
+        params = dict(
+            style=style,
+            color=color,
+            spacing=spacing,
+            angle=angle,
+            density=density,
+            tone=tone,
+            fill=fill,
+        )
+        # Building the pass checks every value first, so that a bad one
+        # cannot leave an existing pass half-updated
+        new_pass = HatchingPass(self.camera, **params)
+        if self._hatching_pass is None:
+            self._hatching_pass = new_pass
+            # Part of the shading: under halos, outlines and lens effects
+            self._add_effect_pass(self._hatching_pass, EFFECT_STAGES["hatching"])
+        else:
+            for name, value in params.items():
+                setattr(self._hatching_pass, name, value)
+        self._hatching_pass.enabled = True
 
     @update_viewer(legend=False, bounds=False)
     def set_tonemapping(self, mode="aces", *, exposure=1.0, white_point=4.0):

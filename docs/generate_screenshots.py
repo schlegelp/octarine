@@ -159,6 +159,26 @@ if __name__ == "__main__":
         finalize(grab(v), window, text, name)
         v.close()
 
+    # Hatching: also made for print, so on white - hatching over the colors,
+    # and the two ink-only styles (with an outline to keep the edge). The
+    # plain white-background shot is shared with the halos above.
+    for name, text, kwargs in [
+        ("effects_hatching", "hatching", {}),
+        ("effects_hatching_ink", 'fill="white", + outline', {"fill": "white"}),
+        (
+            "effects_stippling_ink",
+            'style="dots", fill="white", + outline',
+            {"style": "dots", "fill": "white", "spacing": 4},
+        ),
+    ]:
+        v = make_scene()
+        v.set_bgcolor("w")
+        v.set_hatching(**kwargs)
+        if "fill" in kwargs:
+            v.set_outline()
+        finalize(grab(v), window, text, name)
+        v.close()
+
     # Environment lighting: one tile per preset, plus the baseline. The
     # environment is shown as the background so that the lighting and the
     # backdrop agree, and tone mapped so the highlights do not just clip.

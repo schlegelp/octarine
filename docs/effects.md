@@ -13,6 +13,7 @@ They roughly fall into three categories:
    [ambient occlusion](#ambient-occlusion),
    [outlines](#outlines),
    [halos](#halos),
+   [hatching and stippling](#hatching-and-stippling),
    [depth of field](#depth-of-field) and
    [tone mapping](#tone-mapping-and-exposure)
 
@@ -387,12 +388,13 @@ Currently supported effects:
 | `"ao"`     | Screen-space ambient occlusion: darkens creases, cavities and contact points. See [below](#ambient-occlusion). | `radius`, `intensity`, `bias`, `samples`, `power`, `blur`, `debug` |
 | `"outline"` | Draws a line around silhouettes and along creases. See [below](#outlines). | `color`, `thickness`, `depth_threshold`, `normal_threshold`, `debug` |
 | `"halo"`   | Paints a band of color behind objects, without drawing over them. See [below](#halos). | `color`, `thickness`, `softness`, `depth_threshold`, `background_only`, `debug` |
+| `"hatching"` | Redraws the shading with lines or dots that get denser the darker the surface. See [below](#hatching-and-stippling). | `style`, `color`, `spacing`, `angle`, `density`, `tone`, `fill` |
 | `"tonemap"` | Compresses the high dynamic range image into what the display can show; also the exposure control. See [below](#tone-mapping-and-exposure). | `mode`, `exposure`, `white_point` |
 | `"normal"` | Renders normals reconstructed from the depth buffer.           | - |
 | `"bloom"`  | Physically-based bloom: makes bright regions glow.             | `bloom_strength`, `max_mip_levels`, `filter_radius`, `use_karis_average` |
 
 Passes run in a fixed order, whatever order you switch them on in: ambient
-occlusion, then halos, then outlines, then lens and image effects (depth of field,
+occlusion, then hatching, then halos, then outlines, then lens and image effects (depth of field,
 bloom, fog, ...), then tone mapping, and finally `pygfx`' own anti-aliasing.
 That way a depth-of-field blur blurs the occlusion and the outlines along
 with everything else, and the anti-aliasing sees values that have already
@@ -618,6 +620,78 @@ within each object, the halo the border around it.
     transparent alpha mode) neither cast a halo nor receive one. Where two
     objects intersect rather than one passing in front of the other, there
     is no step in depth and hence no halo along the line where they meet.
+
+## Hatching and stippling
+
+[`octarine.Viewer.set_hatching`][] redraws the shading of objects the way a
+pen-and-ink illustration would: with parallel lines (hatching) or dots
+(stippling) that get denser the darker the surface is. In the shadows,
+hatching adds a second set of lines at right angles (cross-hatching), and a
+third in the deepest ones.
+
+This is for large meshes - brain regions, neuropils, cell bodies at high
+zoom - whose shading tends to wash out in print, and is lost entirely in
+black and white. It does little for thin objects such as neurites, which
+are too narrow to show a pattern; for those, see [halos](#halos).
+
+```python
+>>> v = oc.Viewer()
+>>> v.set_bgcolor('w')
+>>> v.add_mesh(mesh)
+
+>>> # Enable with default settings (black lines over the objects' colors)
+>>> v.set_hatching()
+
+>>> # Black dots on white, i.e. a drawing in ink only
+>>> v.set_hatching(style='dots', fill='white')
+
+>>> # Disable again
+>>> v.set_hatching(False)
+```
+
+![white background](_static/effects_halo_before.png){ width="24%" }
+![hatching](_static/effects_hatching.png){ width="24%" }
+![hatching, fill="white", with an outline](_static/effects_hatching_ink.png){ width="24%" }
+![stippling, fill="white", with an outline](_static/effects_stippling_ink.png){ width="24%" }
+
+The two images on the right also have an [outline](#outlines) switched on
+(see the tip below).
+
+The parameters:
+
+- `style`: `"lines"` (the default) for hatching, `"dots"` for stippling
+- `color`: color of the ink. Its alpha channel doubles as the strength of
+  the effect, so `"#0008"` gives lighter strokes
+- `spacing`: distance between lines (or dots) in physical pixels, at
+  least 2. Line widths and dot sizes scale with it
+- `angle`: direction of the lines in degrees, counter-clockwise from
+  horizontal (default 45, bottom left to top right). Ignored for dots
+- `density`: scales how much ink a given darkness gets - below 1 for
+  lighter, above 1 for heavier shading
+- `tone`: where the darkness comes from. `"image"` (the default) uses the
+  brightness of the rendered image, so the strokes follow the scene's
+  lights - but also its colors: a dark object gets plenty of ink even where
+  it is lit. `"light"` uses a fixed light from the top left of the view
+  instead, which only depends on the shape
+- `fill`: `None` (the default) draws the strokes over the objects' own
+  colors. A color replaces them, e.g. `fill="white"` for black ink on white
+
+!!! tip "Black-and-white figures"
+
+    With `fill="white"`, the lit side of an object has little or no ink and
+    its edge disappears into a white background. Add an
+    [outline](#outlines) to draw the edge: `v.set_hatching(fill="white")`
+    followed by `v.set_outline()`. Take the screenshot with supersampling,
+    e.g. `v.screenshot('figure.png', supersample=4)`: the spacing is scaled
+    with it, so the pattern comes out the same as on screen.
+
+!!! note
+
+    The pattern is laid out on the screen, not on the surface, so it does
+    not move with the object: fine for still images, but in an animation
+    the object appears to turn underneath the strokes. As with the other
+    screen-space effects, only objects that write depth are hatched - the
+    background and meshes with a transparent alpha mode are left alone.
 
 ## Depth of field
 
