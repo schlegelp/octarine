@@ -8,6 +8,8 @@ import pygfx as gfx
 import trimesh as tm
 import octarine as oc
 
+from conftest import slider_ticks, slider_value
+
 from octarine.shaders.environment import _light_solid_angle
 from octarine.shaders.matcap import _softbox_irradiance
 from octarine.shaders import (
@@ -1454,6 +1456,144 @@ def test_tonemap_gui(controls, scene_viewer):
 
     controls.tonemap_checkbox.setChecked(False)
     assert scene_viewer._tonemap_pass is None
+
+
+def test_gui_follows_outline(controls, scene_viewer):
+    """Effects changed via the API must show up in an open panel - and
+    survive touching one of its other controls. (Likewise below.)"""
+    v, c = scene_viewer, controls
+    assert v.controls is c
+    # A color the dropdown does not have, and a threshold
+    v.set_outline(color="#ff000080", thickness=3, depth_threshold=0.05)
+    assert c.outline_checkbox.isChecked()
+    assert c.outline_color_dropdown.currentText() == "Custom"
+    assert slider_value(c.outline_thickness_slider) == 3
+    c.outline_normal_slider.setValue(slider_ticks(c.outline_normal_slider, 0.5))
+    p = v._outline_pass
+    assert p.normal_threshold == pytest.approx(0.5)
+    assert p.color.hex == "#ff0000" and p.color.a == pytest.approx(0.5, abs=0.01)
+    assert p.thickness == 3 and p.depth_threshold == pytest.approx(0.05)
+    v.set_outline(False)
+    assert not c.outline_checkbox.isChecked()
+
+
+def test_gui_follows_halo(controls, scene_viewer):
+    v, c = scene_viewer, controls
+    v.set_halo(color="auto", thickness=5, behind="gap")
+    assert c.halo_checkbox.isChecked()
+    assert c.halo_color_dropdown.currentText() == "Object color"
+    assert c.halo_behind_dropdown.currentText() == "Gap"
+    assert slider_value(c.halo_thickness_slider) == 5
+    c.halo_softness_slider.setValue(slider_ticks(c.halo_softness_slider, 0.5))
+    p = v._halo_pass
+    assert p.softness == pytest.approx(0.5)
+    assert (p.color, p.behind, p.thickness) == ("auto", "gap", 5)
+
+
+def test_gui_follows_hatching(controls, scene_viewer):
+    v, c = scene_viewer, controls
+    # The ink color has no control at all
+    v.set_hatching(style="dots", spacing=9, color="navy")
+    assert c.hatching_style_dropdown.currentText() == "Dots"
+    assert slider_value(c.hatching_spacing_slider) == pytest.approx(9)
+    c.hatching_density_slider.setValue(slider_ticks(c.hatching_density_slider, 2))
+    p = v._hatching_pass
+    assert p.density == pytest.approx(2)
+    assert p.style == "dots" and p.spacing == pytest.approx(9)
+    assert p.color.hex == gfx.Color("navy").hex
+
+
+def test_gui_follows_edl(controls, scene_viewer):
+    v, c = scene_viewer, controls
+    v.add_effect("edl", strength=12, radius=3)
+    assert c.edl_checkbox.isChecked()
+    assert slider_value(c.edl_strength_slider) == pytest.approx(12)
+    c.edl_radius_slider.setValue(slider_ticks(c.edl_radius_slider, 2))
+    assert v._edl_pass.radius == pytest.approx(2)
+    assert v._edl_pass.strength == pytest.approx(12)
+    v.add_effect("edl", disable=True)
+    assert v._edl_pass is None
+    assert not c.edl_checkbox.isChecked()
+
+
+def test_gui_follows_tonemapping(controls, scene_viewer):
+    v, c = scene_viewer, controls
+    v.set_tonemapping("filmic", exposure=4.0, white_point=6)
+    assert c.tonemap_dropdown.currentText() == "Filmic"
+    assert slider_value(c.tonemap_exposure_slider) == pytest.approx(2)  # stops
+    c.tonemap_white_slider.setValue(slider_ticks(c.tonemap_white_slider, 8))
+    p = v._tonemap_pass
+    assert p.white_point == pytest.approx(8)
+    assert p.mode == "filmic" and p.exposure == pytest.approx(4)
+    # ... also via the `exposure` property, which bypasses `set_tonemapping`
+    v.exposure = 2.0
+    assert slider_value(c.tonemap_exposure_slider) == pytest.approx(1)
+    v.set_tonemapping(None)
+    assert not c.tonemap_checkbox.isChecked()
+
+
+def test_gui_follows_environment(controls, scene_viewer):
+    v, c = scene_viewer, controls
+    # `reflectivity` has no control
+    v.set_environment("sky", rotation=90, reflectivity=0.8)
+    assert c.env_checkbox.isChecked()
+    assert c.env_dropdown.currentText() == "Sky"
+    assert slider_value(c.env_rotation_slider) == 90
+    c.env_roughness_slider.setValue(slider_ticks(c.env_roughness_slider, 0.7))
+    kwargs = v._env_kwargs
+    assert kwargs["roughness"] == pytest.approx(0.7)
+    assert kwargs["reflectivity"] == 0.8 and kwargs["rotation"] == 90
+    v.set_environment(None)
+    assert not c.env_checkbox.isChecked()
+
+
+def test_gui_follows_depth_of_field(controls, scene_viewer):
+    v, c = scene_viewer, controls
+    # A fixed focus, which toggling "Smooth" must keep
+    v.set_depth_of_field(focus=5, aperture=50, max_radius=10)
+    assert c.dof_checkbox.isChecked()
+    assert c.dof_focus_dropdown.currentText() == "Fix"
+    assert slider_value(c.dof_strength_slider) == 50
+    c.dof_radius_slider.setValue(slider_ticks(c.dof_radius_slider, 20))
+    c.dof_smooth_checkbox.setChecked(True)
+    p = v._dof_pass
+    assert p.max_radius == 20 and p.aperture == 50 and p.focus == 5
+
+    # A smoothing time of its own survives an off/on cycle in the panel
+    v.set_depth_of_field(smooth=1.5)
+    v.set_depth_of_field(False)
+    assert not c.dof_checkbox.isChecked()
+    c.dof_checkbox.setChecked(True)
+    assert v._dof_pass.smooth == pytest.approx(1.5)
+
+
+def test_gui_follows_materials_and_shadows(controls, scene_viewer):
+    v, c = scene_viewer, controls
+    v.set_silhouette(3)
+    assert c.silhouette_checkbox.isChecked()
+    assert slider_value(c.silhouette_slider) == pytest.approx(3)
+    v.set_silhouette(0)
+    assert not c.silhouette_checkbox.isChecked()
+    v.set_matcap("gold", tint=0.3)
+    assert c.matcap_checkbox.isChecked()
+    assert c.matcap_dropdown.currentText() == "Gold"
+    assert slider_value(c.matcap_tint_slider) == pytest.approx(0.3)
+    v.shadows = not v.shadows
+    assert c.shadows_checkbox.isChecked() == v.shadows
+
+
+def test_gui_section_names(controls):
+    """Every name the viewer syncs by must be a section of the panel."""
+    import inspect
+    import re
+
+    from octarine import viewer
+
+    source = inspect.getsource(viewer)
+    sent = set(re.findall(r'syncs_controls\("(\w+)"\)', source))
+    sent |= set(viewer.EFFECT_ATTRS)  # via `add_effect`
+    sent |= set(re.findall(r'_sync_controls\("(\w+)"\)', source))
+    assert sent == set(controls._effect_syncs)
 
 
 def test_gui_reflects_api_state(scene_viewer):

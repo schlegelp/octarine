@@ -90,6 +90,7 @@ EFFECT_ATTRS = {
     "halo": "_halo_pass",
     "hatching": "_hatching_pass",
     "tonemap": "_tonemap_pass",
+    "edl": "_edl_pass",
 }
 
 EFFECT_STAGES = {"ao": 0, "hatching": 0.25, "halo": 0.5, "outline": 1, "tonemap": 3}
@@ -191,6 +192,26 @@ SHADOW_MARGIN = 1.1
 # pygfx can only render meshes, lines and points into a shadow map; it raises
 # a `RuntimeError` for anything else (volumes, text, images, ...)
 SHADOW_CASTERS = (gfx.Mesh, gfx.Line, gfx.Points)
+
+
+def syncs_controls(name):
+    """Decorator: have an open control panel show the changed effect `name`.
+
+    Runs after the method returns - see `Viewer._sync_controls`.
+    """
+
+    def decorator(func):
+        @wraps(func)
+        def wrapper(self, *args, **kwargs):
+            # Only once it went through: a setter that raises has changed
+            # nothing (see `_update_pass`), and its error is the one to see
+            result = func(self, *args, **kwargs)
+            self._sync_controls(name)
+            return result
+
+        return wrapper
+
+    return decorator
 
 
 def update_viewer(legend=True, bounds=True):
@@ -634,9 +655,11 @@ class Viewer:
         self._outline_pass = None
         self._halo_pass = None
         self._hatching_pass = None
+        self._edl_pass = None
         self._tonemap_pass = None
         # Image-based lighting; see `Viewer.set_environment`
         self._env_map = None
+        self._env_kwargs = None  # the last `set_environment` call, in full
         self._env_settings = {}
         self._env_background = False
         self._pre_env_light_intensities = None
@@ -1186,6 +1209,7 @@ class Viewer:
 
         self._shadows = v
         self._update_shadows()
+        self._sync_controls("shadows")
 
         self._render_stale = True
 
@@ -2012,9 +2036,13 @@ class Viewer:
             effect_cls = AmbientOcclusionPass
             kwargs.setdefault("camera", self.camera)
             # An explicit radius pins the effect to it, otherwise we keep
-            # deriving it from the scene (see `Viewer._update_ao_radius`)
-            self._ao_auto_radius = "radius" not in kwargs
-            kwargs.setdefault("radius", self._default_ao_radius())
+            # deriving it from the scene (see `Viewer._update_ao_radius`).
+            # Updating an existing pass leaves its radius alone unless asked.
+            if self._ao_pass is None:
+                self._ao_auto_radius = "radius" not in kwargs
+                kwargs.setdefault("radius", self._default_ao_radius())
+            elif "radius" in kwargs:
+                self._ao_auto_radius = False
         elif effect == "outline":
             from .shaders import OutlinePass
 
@@ -2051,6 +2079,7 @@ class Viewer:
                     if p is getattr(self, attr, None):
                         setattr(self, attr, None)
                 self._render_stale = True
+                self._sync_controls(effect)
             return
 
         if p is None:
@@ -2069,6 +2098,9 @@ class Viewer:
                 # unless told otherwise
                 p.background_source = self._background_colors
         else:
+            # A pass that was added some other way is ours from now on, too
+            if effect in EFFECT_ATTRS:
+                setattr(self, EFFECT_ATTRS[effect], p)
             # Update parameters
             for k, v in kwargs.items():
                 if hasattr(p, k):
@@ -2078,6 +2110,7 @@ class Viewer:
             # May have been switched off via e.g. `set_outline(False)`
             p.enabled = True
 
+        self._sync_controls(effect)
         self._render_stale = True
 
     def show(self, use_sidecar=False, toolbar=False, start_loop=False):
@@ -3921,6 +3954,7 @@ class Viewer:
                     v.material.alpha_mode = mode
 
     @update_viewer(legend=False, bounds=False)
+    @syncs_controls("silhouette")
     def set_silhouette(self, silhouette, objects=None):
         """Set Neuroglancer-style silhouette rendering for meshes.
 
@@ -4000,6 +4034,7 @@ class Viewer:
                 )
 
     @update_viewer(legend=False, bounds=False)
+    @syncs_controls("subsurface")
     def set_subsurface(self, subsurface=1.0, objects=None, **kwargs):
         """Set subsurface scattering (translucency) for meshes.
 
@@ -4107,6 +4142,7 @@ class Viewer:
                 setattr(mat, prop, value)
 
     @update_viewer(legend=False, bounds=False)
+    @syncs_controls("matcap")
     def set_matcap(self, matcap="pearl", objects=None, *, tint=None, **overrides):
         """Shade meshes with a matcap instead of with the scene's lights.
 
@@ -4264,6 +4300,7 @@ class Viewer:
             v.material = new_mat
 
     @update_viewer(legend=False, bounds=False)
+    @syncs_controls("env")
     def set_environment(
         self,
         preset="studio",
@@ -4387,6 +4424,20 @@ class Viewer:
 
         self._env_map = procedural_env_map(
             preset, resolution=resolution, rotation=rotation, **overrides
+        )
+        # The call in full, for the control panel: what it changes, it
+        # changes on top of everything else that was set
+        self._env_kwargs = dict(
+            preset=preset,
+            resolution=resolution,
+            rotation=rotation,
+            show_background=show_background,
+            pbr=pbr,
+            roughness=roughness,
+            metalness=metalness,
+            reflectivity=reflectivity,
+            dim_lights=dim_lights,
+            **overrides,
         )
         # What stands in for it where a single color is needed, e.g. the
         # halo's gaps: its average, which is linear and may exceed white
@@ -4547,6 +4598,7 @@ class Viewer:
         return self._env_map
 
     @update_viewer(legend=False, bounds=False)
+    @syncs_controls("dof")
     def set_depth_of_field(
         self,
         enabled=True,
@@ -4672,10 +4724,10 @@ class Viewer:
         self._render_stale = True
 
         # Keep the GUI's radius slider in step with it
-        if self.controls is not None:
-            self.controls.sync_ao_radius()
+        self._sync_controls("ao")
 
     @update_viewer(legend=False, bounds=False)
+    @syncs_controls("ao")
     def set_ambient_occlusion(
         self,
         enabled=True,
@@ -4792,7 +4844,17 @@ class Viewer:
             _update_pass(self._ao_pass, params)
         self._ao_pass.enabled = True
 
+    def _sync_controls(self, name):
+        """Have an open control panel show the current settings of effect `name`.
+
+        `name` is the panel's name for the effect section, e.g. "ao" or
+        "halo"; effects without a section of their own are ignored.
+        """
+        if self.controls is not None:
+            self.controls.sync_effect(name)
+
     @update_viewer(legend=False, bounds=False)
+    @syncs_controls("outline")
     def set_outline(
         self,
         enabled=True,
@@ -4881,6 +4943,7 @@ class Viewer:
         self._outline_pass.enabled = True
 
     @update_viewer(legend=False, bounds=False)
+    @syncs_controls("halo")
     def set_halo(
         self,
         enabled=True,
@@ -5003,6 +5066,7 @@ class Viewer:
         self._halo_pass.enabled = True
 
     @update_viewer(legend=False, bounds=False)
+    @syncs_controls("hatching")
     def set_hatching(
         self,
         enabled=True,
@@ -5101,6 +5165,7 @@ class Viewer:
         self._hatching_pass.enabled = True
 
     @update_viewer(legend=False, bounds=False)
+    @syncs_controls("tonemap")
     def set_tonemapping(self, mode="aces", *, exposure=1.0, white_point=4.0):
         """Set tone mapping (and exposure) for the viewer.
 
@@ -5197,6 +5262,7 @@ class Viewer:
             self.set_tonemapping(exposure=value)
         else:
             self._tonemap_pass.exposure = value
+            self._sync_controls("tonemap")
             self._render_stale = True
 
     @update_viewer(legend=True, bounds=False)

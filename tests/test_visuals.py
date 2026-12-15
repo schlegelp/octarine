@@ -2,6 +2,8 @@ import time
 import pytest
 import octarine as oc
 
+from conftest import slider_ticks, slider_value
+
 import trimesh as tm
 import numpy as np
 import pylinalg as la
@@ -861,6 +863,75 @@ def test_ambient_occlusion_default_radius(mesh):
     big.apply_scale(10)
     v.add_mesh(big, color="blue", name="big")
     assert v._default_ao_radius() > 5 * small
+    v.close()
+
+
+def test_add_effect_keeps_ao_radius(mesh):
+    """Updating AO via `add_effect` must leave a pinned radius alone."""
+    v = oc.Viewer(offscreen=True, size=(100, 100))
+    v.add_mesh(mesh)
+    v.set_ambient_occlusion(radius=0.3)
+    v.add_effect("ao", bleed=1)
+    assert v._ao_pass.radius == pytest.approx(0.3)
+    assert not v._ao_auto_radius
+    v.close()
+
+
+def test_ao_controls_keep_api_settings(mesh):
+    """AO settings made via the API must survive touching the panel.
+
+    Each control only changes its own setting, and the panel follows what
+    is set via the API - also while it is open.
+    """
+    QtWidgets = pytest.importorskip("PySide6.QtWidgets", exc_type=ImportError)
+    QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+
+    from octarine.controls import Controls
+
+    v = oc.Viewer(offscreen=True, size=(200, 200), ambient_occlusion=False)
+    v.add_mesh(mesh, color="red")
+
+    # Set before the panel exists, and off the sliders' steps
+    v.set_ambient_occlusion(bleed=0.33, bias=0.012)
+    ctrl = Controls(v)
+    assert v.controls is ctrl
+    ao = v._ao_pass
+    ctrl.ao_power_slider.setValue(slider_ticks(ctrl.ao_power_slider, 2))
+    assert ao.power == pytest.approx(2)
+    assert ao.bleed == pytest.approx(0.33)
+    assert ao.bias == pytest.approx(0.012)
+    # ... and the radius keeps following the scene
+    assert v._ao_auto_radius
+
+    # Set while the panel is open: it must show it, and keep it
+    v.set_ambient_occlusion(bleed=1, intensity=5, samples=8, debug=True)
+    assert slider_value(ctrl.ao_bleed_slider) == pytest.approx(1)
+    # Beyond the slider's range: the range grows instead of clipping
+    assert slider_value(ctrl.ao_intensity_slider) == pytest.approx(5)
+    assert slider_value(ctrl.ao_samples_slider) == 8
+    assert ctrl.ao_debug_checkbox.isChecked()
+    ctrl.ao_bias_slider.setValue(slider_ticks(ctrl.ao_bias_slider, 0.02))
+    assert ao.bias == pytest.approx(0.02)
+    assert (ao.bleed, ao.intensity, ao.samples, ao.debug) == (1, 5, 8, True)
+
+    # A radius set via the API pins it, and shows up on the slider
+    v.set_ambient_occlusion(radius=0.3, bleed=1, intensity=5, samples=8)
+    assert slider_value(ctrl.ao_radius_slider) == pytest.approx(0.3, rel=0.02)
+    ctrl.ao_power_slider.setValue(slider_ticks(ctrl.ao_power_slider, 1.5))
+    assert ao.radius == pytest.approx(0.3)
+
+    # Switching off and on, via the API or the panel, is reflected and
+    # brings the settings back
+    v.set_ambient_occlusion(False)
+    assert not ctrl.ao_checkbox.isChecked()
+    assert not ctrl.ao_bleed_slider.isEnabled()
+    ctrl.ao_checkbox.setChecked(True)
+    assert ao.enabled and ao.bleed == 1 and ao.radius == pytest.approx(0.3)
+    v.add_effect("ao", disable=True)
+    assert not ctrl.ao_checkbox.isChecked()
+    v.add_effect("ao", bleed=0.5)
+    assert ctrl.ao_checkbox.isChecked()
+    assert slider_value(ctrl.ao_bleed_slider) == pytest.approx(0.5)
     v.close()
 
 

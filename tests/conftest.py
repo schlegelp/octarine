@@ -112,3 +112,16 @@ def bands(viewer):
         cols = np.where(lit[mid])[0]
         out.append((hi - lo + 1, tuple(img[mid, cols[len(cols) // 2]])))
     return out
+
+
+# ------------------------------------------------------------ control panel
+
+
+def slider_ticks(slider, value):
+    """The tick at which an effect slider of the control panel shows `value`."""
+    return round(value / slider._step)
+
+
+def slider_value(slider):
+    """The value an effect slider of the control panel shows."""
+    return slider.value() * slider._step

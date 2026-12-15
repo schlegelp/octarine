@@ -1029,6 +1029,55 @@ class Controls(AnimationControlsMixin, QtWidgets.QWidget):
         except ImportError:
             shaders_available = False
 
+        # Each section below works the same way:
+        # - Its widgets show the viewer's settings through a function in
+        #   `self._effect_syncs`, which runs once at the end of the section and
+        #   again whenever the viewer changes them (see `sync_effect`).
+        # - A widget changes only its own setting: the rest is taken from what
+        #   is in place, so that whatever was set via the API survives touching
+        #   the panel - even settings it has no control for.
+        # - Changes made while the widgets are being synced are not news, and
+        #   are not sent back (`self._syncing`); changes the panel applies are
+        #   not synced back to it (`self._applying`, see `_apply_effect`).
+
+        self._effect_syncs = {}
+        self._syncing = set()
+        self._applying = set()
+
+        def active(name, checkbox):
+            """Whether a change to section `name` should go to the viewer."""
+            return checkbox.isChecked() and name not in self._syncing
+
+        value = self._slider_value
+        selected = self._selected
+
+        def enable(widgets, on):
+            for widget in widgets:
+                widget.setEnabled(on)
+
+        def show_state(checkbox, widgets, on):
+            """Show a section as on or off; returns `on`."""
+            checkbox.setChecked(on)
+            enable(widgets, on)
+            return on
+
+        def pass_kwargs(p, names):
+            """The settings `names` as they are on pass `p`."""
+            return {name: getattr(p, name) for name in names}
+
+        def connect_toggle(name, checkbox, widgets, on, off, after=None):
+            """Wire up a section's checkbox: (un)grey its widgets and - unless
+            it is just being synced - call `on()` or `off()`."""
+
+            def toggle(checked):
+                enable(widgets, checked)
+                if after is not None:
+                    after()
+                if name not in self._syncing:
+                    (on if checked else off)()
+
+            checkbox.toggled.connect(toggle)
+
         # --- Shadows ---
         # Shadows themselves come straight from pygfx and work without
         # octarine's custom shaders - those only widen the filter that softens
@@ -1044,18 +1093,20 @@ class Controls(AnimationControlsMixin, QtWidgets.QWidget):
         )
         self.shadows_checkbox = self.shadows_section.checkbox
         self.shadows_checkbox.toggled.connect(
-            lambda checked: setattr(self.viewer, "shadows", checked)
+            lambda checked: "shadows" not in self._syncing
+            and self._apply_effect("shadows", setattr, self.viewer, "shadows", checked)
+        )
+        self._effect_syncs["shadows"] = lambda: self.shadows_checkbox.setChecked(
+            self.viewer.shadows
         )
 
         # --- Environment (image-based lighting) ---
-        env_on = getattr(self.viewer, "_env_map", None) is not None
-
         self.env_section = self.add_effect_section(
             "Environment",
             "Light the scene with a procedural environment map instead of "
             "with the lights alone: surfaces are lit from every direction "
             "and pick up reflections of their surroundings.",
-            checked=env_on,
+            checked=getattr(self.viewer, "_env_map", None) is not None,
         )
         self.env_checkbox = self.env_section.checkbox
 
@@ -1064,50 +1115,47 @@ class Controls(AnimationControlsMixin, QtWidgets.QWidget):
             from .shaders import ENVIRONMENT_PRESETS
 
             env_presets = list(ENVIRONMENT_PRESETS)
+        env_options = [(name.title(), name) for name in env_presets]
 
-        env_row = QtWidgets.QHBoxLayout()
-        env_row.addWidget(QtWidgets.QLabel("Preset"))
-        self.env_dropdown = QtWidgets.QComboBox()
-        self.env_dropdown.addItems([name.title() for name in env_presets])
+        self.env_dropdown = self.create_effect_dropdown(
+            "Preset",
+            [name for name, _ in env_options],
+            0,
+            self.env_section.content_layout,
+        )
         if shaders_available:
             for i, name in enumerate(env_presets):
                 self.env_dropdown.setItemData(
                     i, ENVIRONMENT_PRESETS[name]["description"], QtCore.Qt.ToolTipRole
                 )
-        current_env = getattr(self.viewer._env_map, "preset", None) if env_on else None
-        if current_env in env_presets:
-            self.env_dropdown.setCurrentIndex(env_presets.index(current_env))
-        env_row.addWidget(self.env_dropdown)
-        self.env_section.content_layout.addLayout(env_row)
 
         self.env_background_checkbox = QtWidgets.QCheckBox("Show as background")
         self.env_background_checkbox.setToolTip(
             "Also use the environment as the background, so that the "
             "reflections and the backdrop agree."
         )
-        self.env_background_checkbox.setChecked(
-            getattr(self.viewer, "_env_background", False)
-        )
         self.env_section.content_layout.addWidget(self.env_background_checkbox)
 
-        def env_kwargs():
-            return dict(
-                rotation=self.env_rotation_slider.value()
-                * self.env_rotation_slider._step,
-                roughness=self.env_roughness_slider.value()
-                * self.env_roughness_slider._step,
-                metalness=self.env_metalness_slider.value()
-                * self.env_metalness_slider._step,
-                show_background=self.env_background_checkbox.isChecked(),
-            )
+        def env_kwargs(**changed):
+            # The last `set_environment` call in full - including what the
+            # panel has no control for - if there was one
+            kwargs = dict(self.viewer._env_kwargs or {})
+            if not kwargs:
+                kwargs = dict(
+                    preset=selected(env_options, self.env_dropdown),
+                    rotation=value(self.env_rotation_slider),
+                    roughness=value(self.env_roughness_slider),
+                    metalness=value(self.env_metalness_slider),
+                    show_background=self.env_background_checkbox.isChecked(),
+                )
+            kwargs.update(changed)
+            return kwargs
 
-        def update_env(*args):
-            if not self.env_checkbox.isChecked():
-                return
-            self.viewer.set_environment(
-                env_presets[self.env_dropdown.currentIndex()], **env_kwargs()
-            )
-            self.viewer._render_stale = True
+        def update_env(**changed):
+            if active("env", self.env_checkbox):
+                self._apply_effect(
+                    "env", self.viewer.set_environment, **env_kwargs(**changed)
+                )
 
         self.env_rotation_slider = self.create_effect_slider(
             "Rotation",
@@ -1116,7 +1164,7 @@ class Controls(AnimationControlsMixin, QtWidgets.QWidget):
             step=5,
             value=0,
             parent_layout=self.env_section.content_layout,
-            callback=lambda v: update_env(),
+            callback=lambda v: update_env(rotation=v),
         )
         self.env_roughness_slider = self.create_effect_slider(
             "Roughness",
@@ -1125,7 +1173,7 @@ class Controls(AnimationControlsMixin, QtWidgets.QWidget):
             step=0.05,
             value=0.4,
             parent_layout=self.env_section.content_layout,
-            callback=lambda v: update_env(),
+            callback=lambda v: update_env(roughness=v),
         )
         self.env_metalness_slider = self.create_effect_slider(
             "Metalness",
@@ -1134,7 +1182,7 @@ class Controls(AnimationControlsMixin, QtWidgets.QWidget):
             step=0.05,
             value=0.0,
             parent_layout=self.env_section.content_layout,
-            callback=lambda v: update_env(),
+            callback=lambda v: update_env(metalness=v),
         )
 
         env_widgets = (
@@ -1144,140 +1192,161 @@ class Controls(AnimationControlsMixin, QtWidgets.QWidget):
             self.env_roughness_slider,
             self.env_metalness_slider,
         )
-        for widget in env_widgets:
-            widget.setEnabled(env_on)
 
-        def toggle_env(checked):
-            if checked:
-                update_env()
-            else:
-                self.viewer.set_environment(None)
-                self.viewer._render_stale = True
-            for widget in env_widgets:
-                widget.setEnabled(checked)
+        connect_toggle(
+            "env",
+            self.env_checkbox,
+            env_widgets,
+            # An environment that was switched off comes back as it was
+            on=lambda: self._apply_effect(
+                "env", self.viewer.set_environment, **env_kwargs()
+            ),
+            off=lambda: self._apply_effect("env", self.viewer.set_environment, None),
+        )
 
-        self.env_checkbox.toggled.connect(toggle_env)
-        self.env_dropdown.currentIndexChanged.connect(lambda *_: update_env())
-        self.env_background_checkbox.toggled.connect(lambda *_: update_env())
+        def sync_env():
+            show_state(self.env_checkbox, env_widgets, self.viewer._env_map is not None)
+            kwargs = self.viewer._env_kwargs
+            if kwargs is None:
+                return
+            # An environment made from overrides has no preset to show
+            if kwargs["preset"] in env_presets:
+                self._show_option(env_options, self.env_dropdown, kwargs["preset"])
+            self._show_value(self.env_rotation_slider, kwargs["rotation"])
+            self._show_value(self.env_roughness_slider, kwargs["roughness"])
+            self._show_value(self.env_metalness_slider, kwargs["metalness"])
+            self.env_background_checkbox.setChecked(bool(kwargs["show_background"]))
+
+        self.env_dropdown.currentIndexChanged.connect(
+            lambda i: update_env(preset=env_options[i][1])
+        )
+        self.env_background_checkbox.toggled.connect(
+            lambda c: update_env(show_background=c)
+        )
+        self._effect_syncs["env"] = sync_env
 
         # --- Eye-Dome Lighting ---
-        # If EDL was already enabled via the API, reflect that here
-        from pygfx.renderers.wgpu.engine.edl import EDLPass
-
-        edl_pass = None
-        for e in self.viewer.renderer.effect_passes:
-            if isinstance(e, EDLPass):
-                edl_pass = e
-                break
-
+        edl_pass = self.viewer._edl_pass
         self.edl_section = self.add_effect_section(
             "Eye-Dome Lighting",
             "Enhance depth perception for complex geometries by darkening "
             "edges based on depth differences between neighboring pixels.",
-            checked=edl_pass is not None,
+            checked=edl_pass is not None and edl_pass.enabled,
         )
         self.edl_checkbox = self.edl_section.checkbox
 
-        def update_edl(*args):
-            if not self.edl_checkbox.isChecked():
-                return
-            strength = self.edl_strength_slider
-            radius = self.edl_radius_slider
-            self.viewer.add_effect(
-                "edl",
-                strength=strength.value() * strength._step,
-                radius=radius.value() * radius._step,
-            )
-            self.viewer._render_stale = True
+        def update_edl(**changed):
+            # `add_effect` only touches the parameters it is given
+            if active("edl", self.edl_checkbox):
+                self._apply_effect("edl", self.viewer.add_effect, "edl", **changed)
 
         self.edl_strength_slider = self.create_effect_slider(
             "Strength",
             min=0.0,
             max=200.0,
             step=0.1,
-            value=edl_pass.strength if edl_pass else 5.0,
+            value=5.0,
             parent_layout=self.edl_section.content_layout,
-            callback=update_edl,
+            callback=lambda v: update_edl(strength=v),
         )
         self.edl_radius_slider = self.create_effect_slider(
             "Radius",
             min=0.1,
             max=10.0,
             step=0.1,
-            value=edl_pass.radius if edl_pass else 1.5,
+            value=1.5,
             parent_layout=self.edl_section.content_layout,
-            callback=update_edl,
+            callback=lambda v: update_edl(radius=v),
         )
         self.edl_radius_slider.setToolTip("Sampling radius in pixels.")
-        for widget in (self.edl_strength_slider, self.edl_radius_slider):
-            widget.setEnabled(edl_pass is not None)
+        edl_widgets = (self.edl_strength_slider, self.edl_radius_slider)
 
-        def toggle_edl(checked):
-            if checked:
-                update_edl()
-            else:
-                self.viewer.add_effect("edl", disable=True)
-                self.viewer._render_stale = True
-            self.edl_strength_slider.setEnabled(checked)
-            self.edl_radius_slider.setEnabled(checked)
+        connect_toggle(
+            "edl",
+            self.edl_checkbox,
+            edl_widgets,
+            on=lambda: self._apply_effect(
+                "edl",
+                self.viewer.add_effect,
+                "edl",
+                strength=value(self.edl_strength_slider),
+                radius=value(self.edl_radius_slider),
+            ),
+            off=lambda: self._apply_effect(
+                "edl", self.viewer.add_effect, "edl", disable=True
+            ),
+        )
 
-        self.edl_checkbox.toggled.connect(toggle_edl)
+        def sync_edl():
+            p = self.viewer._edl_pass
+            if show_state(self.edl_checkbox, edl_widgets, p is not None and p.enabled):
+                self._show_value(self.edl_strength_slider, p.strength)
+                self._show_value(self.edl_radius_slider, p.radius)
+
+        self._effect_syncs["edl"] = sync_edl
 
         # --- Ambient occlusion ---
-        # If AO was already enabled via the API, reflect that here
         ao_pass = getattr(self.viewer, "_ao_pass", None)
-        ao_on = ao_pass is not None and ao_pass.enabled
-
         self.ao_section = self.add_effect_section(
             "Ambient Occlusion",
             "Darken creases, cavities and the points where objects touch by "
             "estimating how much of the surrounding hemisphere is blocked at "
             "each pixel. Optionally adds colour bleeding: light bounced off "
             "nearby surfaces, in their colour.",
-            checked=ao_on,
+            checked=ao_pass is not None and ao_pass.enabled,
         )
         self.ao_checkbox = self.ao_section.checkbox
 
-        def ao_kwargs():
-            def value(slider):
-                return slider.value() * slider._step
+        # The settings `ao_kwargs` reads off the pass, i.e. the ones the panel
+        # has to keep when it changes another - and likewise for the other
+        # sections below. N.B. the fallbacks on the widgets are what a section
+        # starts from when switched on without a pass (also after
+        # `add_effect(..., disable=True)`, which leaves the widgets as they
+        # were and so brings back what was there).
+        ao_names = ("intensity", "bias", "samples", "power", "bleed", "blur", "debug")
 
-            return dict(
-                # `None` lets the viewer keep deriving the radius from the
-                # scene; we only pin it once the user has picked one
-                radius=value(self.ao_radius_slider)
-                if self._ao_radius_touched
-                else None,
-                intensity=value(self.ao_intensity_slider),
-                bias=value(self.ao_bias_slider),
-                samples=int(value(self.ao_samples_slider)),
-                power=value(self.ao_power_slider),
-                bleed=value(self.ao_bleed_slider),
-                blur=self.ao_blur_checkbox.isChecked(),
-                debug=self.ao_debug_checkbox.isChecked(),
-            )
+        def ao_kwargs(**changed):
+            ao = self.viewer._ao_pass
+            if ao is not None:
+                kwargs = pass_kwargs(ao, ao_names)
+                # `None` lets the viewer keep deriving the radius from the scene
+                kwargs["radius"] = None if self.viewer._ao_auto_radius else ao.radius
+            else:
+                kwargs = dict(
+                    # We only pin the radius once the user has picked one
+                    radius=value(self.ao_radius_slider)
+                    if self._ao_radius_touched
+                    else None,
+                    intensity=value(self.ao_intensity_slider),
+                    bias=value(self.ao_bias_slider),
+                    samples=int(value(self.ao_samples_slider)),
+                    power=value(self.ao_power_slider),
+                    bleed=value(self.ao_bleed_slider),
+                    blur=self.ao_blur_checkbox.isChecked(),
+                    debug=self.ao_debug_checkbox.isChecked(),
+                )
+            kwargs.update(changed)
+            return kwargs
 
-        def update_ao(*args):
-            # While the radius slider is being re-ranged its value is
-            # meaningless; the caller applies the settings afterwards
-            if not self.ao_checkbox.isChecked() or self._updating_ao_radius:
-                return
-            self.viewer.set_ambient_occlusion(**ao_kwargs())
+        def update_ao(**changed):
+            # While the radius slider is being re-ranged its value is not news
+            if active("ao", self.ao_checkbox) and not self._updating_ao_radius:
+                self._apply_effect(
+                    "ao", self.viewer.set_ambient_occlusion, **ao_kwargs(**changed)
+                )
 
         def update_ao_radius(value):
             # Once the user has dialled in a radius we stop overriding it
-            # with the scene-derived default (see `update_ao_radius_range`)
-            if not self._updating_ao_radius:
+            # with the scene-derived default (see `_fit_ao_radius_slider`)
+            if not self._updating_ao_radius and "ao" not in self._syncing:
                 self._ao_radius_touched = True
-            update_ao()
+            update_ao(radius=value)
 
         # The radius is in world units, so - unlike the other parameters - its
         # slider has to be scaled to the scene; see `_fit_ao_radius_slider`
         self._updating_ao_radius = False
-        self._ao_radius_touched = (
-            ao_pass is not None and not self.viewer._ao_auto_radius
-        )
-        ao_radius = ao_pass.radius if ao_pass else self.viewer._default_ao_radius()
+        self._ao_radius_touched = False
+        ao_radius = self.viewer._default_ao_radius()
 
         self.ao_radius_slider = self.create_effect_slider(
             "Radius",
@@ -1298,9 +1367,9 @@ class Controls(AnimationControlsMixin, QtWidgets.QWidget):
             min=0.0,
             max=2.0,
             step=0.05,
-            value=ao_pass.intensity if ao_pass else 1.0,
+            value=1.0,
             parent_layout=self.ao_section.content_layout,
-            callback=update_ao,
+            callback=lambda v: update_ao(intensity=v),
         )
         self.ao_intensity_slider.setToolTip(
             "Strength of the darkening, from 0 (no effect) to 1 (fully "
@@ -1311,9 +1380,9 @@ class Controls(AnimationControlsMixin, QtWidgets.QWidget):
             min=0.0,
             max=0.1,
             step=0.005,
-            value=ao_pass.bias if ao_pass else 0.01,
+            value=0.01,
             parent_layout=self.ao_section.content_layout,
-            callback=update_ao,
+            callback=lambda v: update_ao(bias=v),
         )
         self.ao_bias_slider.setToolTip(
             "Occluders closer to the surface than this - as a fraction of the "
@@ -1325,9 +1394,9 @@ class Controls(AnimationControlsMixin, QtWidgets.QWidget):
             min=4,
             max=64,
             step=4,
-            value=ao_pass.samples if ao_pass else 16,
+            value=16,
             parent_layout=self.ao_section.content_layout,
-            callback=update_ao,
+            callback=lambda v: update_ao(samples=int(v)),
         )
         self.ao_samples_slider.setToolTip(
             "Number of hemisphere samples per pixel. More samples mean less "
@@ -1338,9 +1407,9 @@ class Controls(AnimationControlsMixin, QtWidgets.QWidget):
             min=0.2,
             max=4.0,
             step=0.1,
-            value=ao_pass.power if ao_pass else 1.0,
+            value=1.0,
             parent_layout=self.ao_section.content_layout,
-            callback=update_ao,
+            callback=lambda v: update_ao(power=v),
         )
         self.ao_power_slider.setToolTip(
             "Values > 1 restrict the effect to the darkest areas, values < 1 "
@@ -1349,13 +1418,11 @@ class Controls(AnimationControlsMixin, QtWidgets.QWidget):
         self.ao_bleed_slider = self.create_effect_slider(
             "Bleed",
             min=0.0,
-            # Wide enough for whatever was set via the API, so that its value
-            # survives touching another control
-            max=max(2.0, ao_pass.bleed if ao_pass else 0),
+            max=2.0,
             step=0.05,
-            value=ao_pass.bleed if ao_pass else 0.0,
+            value=0.0,
             parent_layout=self.ao_section.content_layout,
-            callback=update_ao,
+            callback=lambda v: update_ao(bleed=v),
         )
         self.ao_bleed_slider.setToolTip(
             "Colour bleeding: how much of the occluded light comes back "
@@ -1371,16 +1438,15 @@ class Controls(AnimationControlsMixin, QtWidgets.QWidget):
             "Blur the occlusion to remove the sampling noise. Turning this "
             "off is mostly useful for debugging."
         )
-        self.ao_blur_checkbox.setChecked(bool(ao_pass.blur) if ao_pass else True)
-        self.ao_blur_checkbox.toggled.connect(update_ao)
+        self.ao_blur_checkbox.setChecked(True)
+        self.ao_blur_checkbox.toggled.connect(lambda c: update_ao(blur=c))
         ao_checkbox_row.addWidget(self.ao_blur_checkbox)
         self.ao_debug_checkbox = QtWidgets.QCheckBox("Debug")
         self.ao_debug_checkbox.setToolTip(
             "Render the occlusion itself as greyscale instead of darkening "
             "the scene. Useful for finding a radius that suits the scene."
         )
-        self.ao_debug_checkbox.setChecked(ao_pass.debug if ao_pass else False)
-        self.ao_debug_checkbox.toggled.connect(update_ao)
+        self.ao_debug_checkbox.toggled.connect(lambda c: update_ao(debug=c))
         ao_checkbox_row.addWidget(self.ao_debug_checkbox)
         ao_checkbox_row.addStretch(1)
         self.ao_section.content_layout.addLayout(ao_checkbox_row)
@@ -1395,108 +1461,138 @@ class Controls(AnimationControlsMixin, QtWidgets.QWidget):
             self.ao_blur_checkbox,
             self.ao_debug_checkbox,
         )
-        for widget in ao_widgets:
-            widget.setEnabled(ao_on)
 
-        def toggle_ao(checked):
-            if checked:
-                # The scene may well have grown since we built the slider
-                self._fit_ao_radius_slider()
-                self.viewer.set_ambient_occlusion(**ao_kwargs())
-            else:
-                self.viewer.set_ambient_occlusion(False)
-            for widget in ao_widgets:
-                widget.setEnabled(checked)
+        def ao_on():
+            # The scene may well have grown since we built the slider
+            self._fit_ao_radius_slider()
+            # A pass that was merely switched off comes back as it was
+            self._apply_effect("ao", self.viewer.set_ambient_occlusion, **ao_kwargs())
 
-        self.ao_checkbox.toggled.connect(toggle_ao)
+        connect_toggle(
+            "ao",
+            self.ao_checkbox,
+            ao_widgets,
+            on=ao_on,
+            off=lambda: self._apply_effect(
+                "ao", self.viewer.set_ambient_occlusion, False
+            ),
+        )
+
+        def sync_ao():
+            ao = self.viewer._ao_pass
+            show_state(self.ao_checkbox, ao_widgets, ao is not None and ao.enabled)
+            if ao is None:
+                return
+            self._ao_radius_touched = not self.viewer._ao_auto_radius
+            self._fit_ao_radius_slider(ao.radius)
+            self._show_value(self.ao_intensity_slider, ao.intensity)
+            self._show_value(self.ao_bias_slider, ao.bias)
+            self._show_value(self.ao_samples_slider, ao.samples)
+            self._show_value(self.ao_power_slider, ao.power)
+            self._show_value(self.ao_bleed_slider, ao.bleed)
+            self.ao_blur_checkbox.setChecked(bool(ao.blur))
+            self.ao_debug_checkbox.setChecked(ao.debug)
+
+        self._effect_syncs["ao"] = sync_ao
 
         # --- Outline ---
-        # If outlines were already enabled via the API, reflect that here
         outline_pass = getattr(self.viewer, "_outline_pass", None)
-        outline_on = outline_pass is not None and outline_pass.enabled
-
         self.outline_section = self.add_effect_section(
             "Outline",
             "Draw a line around silhouettes and along creases, the way a "
             "technical illustration would. Makes overlapping objects of "
             "similar color readable as separate things.",
-            checked=outline_on,
+            checked=outline_pass is not None and outline_pass.enabled,
         )
         self.outline_checkbox = self.outline_section.checkbox
 
-        # Just the three colors an outline is realistically drawn in; the
-        # API takes any color (see `Viewer.set_outline`)
+        # Just the three colors an outline is realistically drawn in (any
+        # other set via the API gets a "Custom" entry); the opacity is a
+        # slider of its own
         outline_colors = [("Black", "#000"), ("White", "#fff"), ("Grey", "#888")]
 
-        def outline_kwargs():
-            def value(slider):
-                return slider.value() * slider._step
+        def rgb_key(c):
+            return gfx.Color(c).hex
 
-            color = gfx.Color(
-                outline_colors[self.outline_color_dropdown.currentIndex()][1]
-            )
-            return dict(
-                color=(*color.rgb, value(self.outline_opacity_slider)),
-                thickness=value(self.outline_thickness_slider),
-                depth_threshold=value(self.outline_depth_slider),
-                normal_threshold=value(self.outline_normal_slider),
-                debug=self.outline_debug_checkbox.isChecked(),
-            )
+        outline_names = (
+            "color",
+            "thickness",
+            "depth_threshold",
+            "normal_threshold",
+            "debug",
+        )
 
-        def update_outline(*args):
-            if not self.outline_checkbox.isChecked():
-                return
-            self.viewer.set_outline(**outline_kwargs())
+        def outline_kwargs(**changed):
+            p = self.viewer._outline_pass
+            if p is not None:
+                kwargs = pass_kwargs(p, outline_names)
+            else:
+                color = selected(outline_colors, self.outline_color_dropdown)
+                kwargs = dict(
+                    color=(*gfx.Color(color).rgb, value(self.outline_opacity_slider)),
+                    thickness=value(self.outline_thickness_slider),
+                    depth_threshold=value(self.outline_depth_slider),
+                    normal_threshold=value(self.outline_normal_slider),
+                    debug=self.outline_debug_checkbox.isChecked(),
+                )
+            kwargs.update(changed)
+            return kwargs
 
-        outline_color_row = QtWidgets.QHBoxLayout()
-        outline_color_row.addWidget(QtWidgets.QLabel("Color"))
-        self.outline_color_dropdown = QtWidgets.QComboBox()
-        self.outline_color_dropdown.addItems([name for name, _ in outline_colors])
-        if outline_on:
-            # Reflect the color that is currently in place, if it is one of ours
-            current = outline_pass.color.hex.lower()
-            for i, (_, value) in enumerate(outline_colors):
-                if gfx.Color(value).hex.lower() == current:
-                    self.outline_color_dropdown.setCurrentIndex(i)
-                    break
-        outline_color_row.addWidget(self.outline_color_dropdown)
-        self.outline_section.content_layout.addLayout(outline_color_row)
+        def update_outline(**changed):
+            if active("outline", self.outline_checkbox):
+                self._apply_effect(
+                    "outline", self.viewer.set_outline, **outline_kwargs(**changed)
+                )
 
+        def outline_rgb(color):
+            """`color`, at the current opacity."""
+            return (*gfx.Color(color).rgb, gfx.Color(outline_kwargs()["color"]).a)
+
+        def outline_alpha(alpha):
+            """The current color, at opacity `alpha`."""
+            return (*gfx.Color(outline_kwargs()["color"]).rgb, alpha)
+
+        self.outline_color_dropdown = self.create_effect_dropdown(
+            "Color",
+            [name for name, _ in outline_colors],
+            0,
+            self.outline_section.content_layout,
+        )
         self.outline_opacity_slider = self.create_effect_slider(
             "Opacity",
             min=0.05,
             max=1.0,
             step=0.05,
-            value=outline_pass.color.a if outline_on else 1.0,
+            value=1.0,
             parent_layout=self.outline_section.content_layout,
-            callback=lambda v: update_outline(),
+            callback=lambda v: update_outline(color=outline_alpha(v)),
         )
         self.outline_thickness_slider = self.create_effect_slider(
             "Thickness",
             min=1,
             max=5,
             step=1,
-            value=outline_pass.thickness if outline_on else 1,
+            value=1,
             parent_layout=self.outline_section.content_layout,
-            callback=lambda v: update_outline(),
+            callback=lambda v: update_outline(thickness=v),
         )
         self.outline_depth_slider = self.create_effect_slider(
             "Depth",
             min=0.002,
             max=0.1,
             step=0.002,
-            value=outline_pass.depth_threshold if outline_on else 0.02,
+            value=0.02,
             parent_layout=self.outline_section.content_layout,
-            callback=lambda v: update_outline(),
+            callback=lambda v: update_outline(depth_threshold=v),
         )
         self.outline_normal_slider = self.create_effect_slider(
             "Crease",
             min=0.0,
             max=1.0,
             step=0.05,
-            value=outline_pass.normal_threshold if outline_on else 0.3,
+            value=0.3,
             parent_layout=self.outline_section.content_layout,
-            callback=lambda v: update_outline(),
+            callback=lambda v: update_outline(normal_threshold=v),
         )
 
         self.outline_debug_checkbox = QtWidgets.QCheckBox("Show edges only")
@@ -1504,10 +1600,9 @@ class Controls(AnimationControlsMixin, QtWidgets.QWidget):
             "Render the detected edges as white on black instead of drawing "
             "them over the scene. Useful for tuning the two thresholds."
         )
-        self.outline_debug_checkbox.setChecked(
-            outline_pass.debug if outline_on else False
+        self.outline_debug_checkbox.toggled.connect(
+            lambda c: update_outline(debug=c)
         )
-        self.outline_debug_checkbox.toggled.connect(update_outline)
         self.outline_section.content_layout.addWidget(self.outline_debug_checkbox)
 
         outline_widgets = (
@@ -1518,38 +1613,51 @@ class Controls(AnimationControlsMixin, QtWidgets.QWidget):
             self.outline_normal_slider,
             self.outline_debug_checkbox,
         )
-        for widget in outline_widgets:
-            widget.setEnabled(outline_on)
 
-        def toggle_outline(checked):
-            if checked:
-                self.viewer.set_outline(**outline_kwargs())
-            else:
-                self.viewer.set_outline(False)
-            for widget in outline_widgets:
-                widget.setEnabled(checked)
+        connect_toggle(
+            "outline",
+            self.outline_checkbox,
+            outline_widgets,
+            on=lambda: self._apply_effect(
+                "outline", self.viewer.set_outline, **outline_kwargs()
+            ),
+            off=lambda: self._apply_effect("outline", self.viewer.set_outline, False),
+        )
 
-        self.outline_checkbox.toggled.connect(toggle_outline)
-        self.outline_color_dropdown.currentIndexChanged.connect(update_outline)
+        def sync_outline():
+            p = self.viewer._outline_pass
+            show_state(self.outline_checkbox, outline_widgets, p is not None and p.enabled)
+            if p is None:
+                return
+            self._show_option(
+                outline_colors, self.outline_color_dropdown, p.color.hex, key=rgb_key
+            )
+            self._show_value(self.outline_opacity_slider, p.color.a)
+            self._show_value(self.outline_thickness_slider, p.thickness)
+            self._show_value(self.outline_depth_slider, p.depth_threshold)
+            self._show_value(self.outline_normal_slider, p.normal_threshold)
+            self.outline_debug_checkbox.setChecked(p.debug)
+
+        self.outline_color_dropdown.currentIndexChanged.connect(
+            lambda i: update_outline(color=outline_rgb(outline_colors[i][1]))
+        )
+        self._effect_syncs["outline"] = sync_outline
 
         # --- Halo ---
-        # If halos were already enabled via the API, reflect that here
         halo_pass = getattr(self.viewer, "_halo_pass", None)
-        halo_on = halo_pass is not None and halo_pass.enabled
-
         self.halo_section = self.add_effect_section(
             "Halo",
             "Paint a band of color behind objects, without drawing over the "
             "objects themselves. Makes thin or pale objects stand out - e.g. "
             "neurons on a white background - and shows which of two "
             "overlapping objects is in front.",
-            checked=halo_on,
+            checked=halo_pass is not None and halo_pass.enabled,
         )
         self.halo_checkbox = self.halo_section.checkbox
 
         # "Auto" takes each object's own color, darkened, and "None" draws no
         # halo on the background (e.g. for gaps only); the API takes any
-        # color (see `Viewer.set_halo`)
+        # color (see `Viewer.set_halo`), which gets a "Custom" entry
         halo_colors = [
             ("Black", "#000"),
             ("White", "#fff"),
@@ -1564,74 +1672,86 @@ class Controls(AnimationControlsMixin, QtWidgets.QWidget):
             # makes pygfx parse the string as a color
             return c is not None and not (isinstance(c, str) and c == "auto")
 
-        def norm(c):
+        def halo_key(c):
             return gfx.Color(c).hex if is_rgba(c) else c
 
-        # A color set via the API that is none of the above gets an entry of
-        # its own, so that touching another control does not replace it
-        if halo_on and norm(halo_pass.color) not in [norm(c) for _, c in halo_colors]:
-            halo_colors.append(("Custom", halo_pass.color.hex))
+        # In the order of `HALO_BEHIND`. (Without shaders the section is
+        # greyed out, and this is never needed.)
+        HALO_BEHIND = shaders.HALO_BEHIND if shaders_available else ()
 
-        def halo_color():
-            return halo_colors[self.halo_color_dropdown.currentIndex()][1]
+        halo_names = (
+            "color",
+            "thickness",
+            "softness",
+            "depth_threshold",
+            "behind",
+            "debug",
+        )
 
-        def halo_kwargs():
-            def value(slider):
-                return slider.value() * slider._step
+        def halo_kwargs(**changed):
+            p = self.viewer._halo_pass
+            if p is not None:
+                kwargs = pass_kwargs(p, halo_names)
+            else:
+                color = selected(halo_colors, self.halo_color_dropdown)
+                if is_rgba(color):
+                    color = (*gfx.Color(color).rgb, value(self.halo_opacity_slider))
+                kwargs = dict(
+                    color=color,
+                    thickness=value(self.halo_thickness_slider),
+                    softness=value(self.halo_softness_slider),
+                    behind=HALO_BEHIND[self.halo_behind_dropdown.currentIndex()],
+                    debug=self.halo_debug_checkbox.isChecked(),
+                )
+            kwargs.update(changed)
+            return kwargs
 
-            color = halo_color()
-            if is_rgba(color):
-                color = (*gfx.Color(color).rgb, value(self.halo_opacity_slider))
-            # There is no control for the depth threshold: keep whatever was
-            # set via the API
-            current = self.viewer._halo_pass
-            return dict(
-                color=color,
-                thickness=value(self.halo_thickness_slider),
-                softness=value(self.halo_softness_slider),
-                depth_threshold=current.depth_threshold if current else 0.02,
-                behind=HALO_BEHIND[self.halo_behind_dropdown.currentIndex()],
-                debug=self.halo_debug_checkbox.isChecked(),
+        def halo_choice(color):
+            """A color picked from the dropdown, at the current opacity -
+            or the slider's, if the current color ("auto", None) has none."""
+            if not is_rgba(color):
+                return color
+            current = halo_kwargs()["color"]
+            alpha = (
+                gfx.Color(current).a
+                if is_rgba(current)
+                else value(self.halo_opacity_slider)
             )
+            return (*gfx.Color(color).rgb, alpha)
+
+        def halo_alpha(alpha):
+            """The current color, at opacity `alpha`. (The slider is greyed
+            out unless the current color is an actual color.)"""
+            return (*gfx.Color(halo_kwargs()["color"]).rgb, alpha)
 
         def sync_opacity_enabled():
             # The opacity is part of the color, which "auto" and "None" do
             # not have
             self.halo_opacity_slider.setEnabled(
-                self.halo_checkbox.isChecked() and is_rgba(halo_color())
+                self.halo_checkbox.isChecked() and is_rgba(halo_kwargs()["color"])
             )
 
-        def update_halo(*args):
+        def update_halo(**changed):
+            if active("halo", self.halo_checkbox):
+                self._apply_effect(
+                    "halo", self.viewer.set_halo, **halo_kwargs(**changed)
+                )
             sync_opacity_enabled()
-            if not self.halo_checkbox.isChecked():
-                return
-            self.viewer.set_halo(**halo_kwargs())
 
-        halo_color_row = QtWidgets.QHBoxLayout()
-        halo_color_row.addWidget(QtWidgets.QLabel("Color"))
-        self.halo_color_dropdown = QtWidgets.QComboBox()
-        self.halo_color_dropdown.addItems([name for name, _ in halo_colors])
-        if halo_on:
-            # Reflect the color that is currently in place
-            for i, (_, value) in enumerate(halo_colors):
-                if norm(value) == norm(halo_pass.color):
-                    self.halo_color_dropdown.setCurrentIndex(i)
-                    break
-        halo_color_row.addWidget(self.halo_color_dropdown)
-        self.halo_section.content_layout.addLayout(halo_color_row)
-
+        self.halo_color_dropdown = self.create_effect_dropdown(
+            "Color",
+            [name for name, _ in halo_colors],
+            0,
+            self.halo_section.content_layout,
+        )
         self.halo_opacity_slider = self.create_effect_slider(
             "Opacity",
             min=0.05,
             max=1.0,
             step=0.05,
-            value=(
-                halo_pass.color.a
-                if halo_on and is_rgba(halo_pass.color)
-                else 1.0
-            ),
+            value=1.0,
             parent_layout=self.halo_section.content_layout,
-            callback=lambda v: update_halo(),
+            callback=lambda v: update_halo(color=halo_alpha(v)),
         )
         # The same range as the API, so that its values survive the round trip
         self.halo_thickness_slider = self.create_effect_slider(
@@ -1639,28 +1759,23 @@ class Controls(AnimationControlsMixin, QtWidgets.QWidget):
             min=0.5,
             max=16,
             step=0.5,
-            value=halo_pass.thickness if halo_on else 2,
+            value=2,
             parent_layout=self.halo_section.content_layout,
-            callback=lambda v: update_halo(),
+            callback=lambda v: update_halo(thickness=v),
         )
         self.halo_softness_slider = self.create_effect_slider(
             "Softness",
             min=0.0,
             max=1.0,
             step=0.05,
-            value=halo_pass.softness if halo_on else 0.0,
+            value=0.0,
             parent_layout=self.halo_section.content_layout,
-            callback=lambda v: update_halo(),
+            callback=lambda v: update_halo(softness=v),
         )
-
-        # What to draw on objects further back (see `Viewer.set_halo`), in
-        # the order of `HALO_BEHIND`. (Without shaders the section is greyed
-        # out, and this is never needed.)
-        HALO_BEHIND = shaders.HALO_BEHIND if shaders_available else ()
         self.halo_behind_dropdown = self.create_effect_dropdown(
             "Behind objects",
             ["Halo", "Gap", "Nothing"],
-            HALO_BEHIND.index(halo_pass.behind) if halo_on else 0,
+            0,
             self.halo_section.content_layout,
         )
         self.halo_behind_dropdown.setToolTip(
@@ -1668,15 +1783,16 @@ class Controls(AnimationControlsMixin, QtWidgets.QWidget):
             "in front: the halo, a gap (the background showing through), or "
             "nothing - which keeps dense scenes from filling up with halos."
         )
-        self.halo_behind_dropdown.currentIndexChanged.connect(update_halo)
+        self.halo_behind_dropdown.currentIndexChanged.connect(
+            lambda i: update_halo(behind=HALO_BEHIND[i])
+        )
 
         self.halo_debug_checkbox = QtWidgets.QCheckBox("Show halo only")
         self.halo_debug_checkbox.setToolTip(
             "Render the halo as white on black instead of drawing it over "
             "the scene."
         )
-        self.halo_debug_checkbox.setChecked(halo_pass.debug if halo_on else False)
-        self.halo_debug_checkbox.toggled.connect(update_halo)
+        self.halo_debug_checkbox.toggled.connect(lambda c: update_halo(debug=c))
         self.halo_section.content_layout.addWidget(self.halo_debug_checkbox)
 
         halo_widgets = (
@@ -1688,145 +1804,140 @@ class Controls(AnimationControlsMixin, QtWidgets.QWidget):
             self.halo_debug_checkbox,
         )
 
-        def toggle_halo(checked):
-            if checked:
-                self.viewer.set_halo(**halo_kwargs())
-            else:
-                self.viewer.set_halo(False)
-            for widget in halo_widgets:
-                widget.setEnabled(checked)
-            sync_opacity_enabled()  # depends on the color, too
+        connect_toggle(
+            "halo",
+            self.halo_checkbox,
+            halo_widgets,
+            on=lambda: self._apply_effect("halo", self.viewer.set_halo, **halo_kwargs()),
+            off=lambda: self._apply_effect("halo", self.viewer.set_halo, False),
+            after=sync_opacity_enabled,  # depends on the color, too
+        )
 
-        for widget in halo_widgets:
-            widget.setEnabled(halo_on)
-        sync_opacity_enabled()
+        def sync_halo():
+            p = self.viewer._halo_pass
+            show_state(self.halo_checkbox, halo_widgets, p is not None and p.enabled)
+            if p is not None:
+                self._show_option(
+                    halo_colors, self.halo_color_dropdown, p.color, key=halo_key
+                )
+                if is_rgba(p.color):
+                    self._show_value(self.halo_opacity_slider, p.color.a)
+                self._show_value(self.halo_thickness_slider, p.thickness)
+                self._show_value(self.halo_softness_slider, p.softness)
+                self.halo_behind_dropdown.setCurrentIndex(HALO_BEHIND.index(p.behind))
+                self.halo_debug_checkbox.setChecked(p.debug)
+            sync_opacity_enabled()
 
-        self.halo_checkbox.toggled.connect(toggle_halo)
-        self.halo_color_dropdown.currentIndexChanged.connect(update_halo)
+        self.halo_color_dropdown.currentIndexChanged.connect(
+            lambda i: update_halo(color=halo_choice(halo_colors[i][1]))
+        )
+        self._effect_syncs["halo"] = sync_halo
 
         # --- Hatching ---
-        # If hatching was already set up via the API, reflect that here -
-        # also its settings while it is switched off, so that ticking the
-        # checkbox brings back what was there
         hatch_pass = getattr(self.viewer, "_hatching_pass", None)
-        hatch_on = hatch_pass is not None and hatch_pass.enabled
-        hatch_set = hatch_pass is not None
-
         self.hatching_section = self.add_effect_section(
             "Hatching",
             "Redraw the shading of objects with lines or dots that get denser "
             "the darker the surface, like a pen-and-ink drawing. Keeps the "
             "shape of large, pale meshes readable in print, even in black "
             "and white.",
-            checked=hatch_on,
+            checked=hatch_pass is not None and hatch_pass.enabled,
         )
         self.hatching_checkbox = self.hatching_section.checkbox
 
         hatch_styles = [("Lines", "lines"), ("Dots", "dots")]
         hatch_tones = [("Image brightness", "image"), ("Fixed light", "light")]
-        # `None` keeps the objects' own colors
+        # `None` keeps the objects' own colors; any other fill set via the API
+        # gets a "Custom" entry
         hatch_fills = [("Object colors", None), ("White", "#ffffff")]
-        fill_index = 0
-        if hatch_set and hatch_pass.fill is not None:
-            # N.B. with alpha: a see-through white is not "White"
-            if hatch_pass.fill.hexa == "#ffffffff":
-                fill_index = 1
-            else:
-                # A fill set via the API gets an entry of its own, so that
-                # touching another control does not replace it
-                hatch_fills.append(("Custom", hatch_pass.fill.hexa))
-                fill_index = 2
 
-        def selected(items, dropdown):
-            return items[dropdown.currentIndex()][1]
+        def fill_key(c):
+            # N.B. with alpha: a see-through white is not "White"
+            return None if c is None else gfx.Color(c).hexa
 
         layout = self.hatching_section.content_layout
         self.hatching_style_dropdown = self.create_effect_dropdown(
-            "Style",
-            [name for name, _ in hatch_styles],
-            [v for _, v in hatch_styles].index(hatch_pass.style) if hatch_set else 0,
-            layout,
+            "Style", [name for name, _ in hatch_styles], 0, layout
         )
         self.hatching_tone_dropdown = self.create_effect_dropdown(
-            "Tone",
-            [name for name, _ in hatch_tones],
-            [v for _, v in hatch_tones].index(hatch_pass.tone) if hatch_set else 0,
-            layout,
+            "Tone", [name for name, _ in hatch_tones], 0, layout
         )
         self.hatching_fill_dropdown = self.create_effect_dropdown(
-            "Fill", [name for name, _ in hatch_fills], fill_index, layout
+            "Fill", [name for name, _ in hatch_fills], 0, layout
         )
 
-        def hatching_kwargs():
-            def value(slider):
-                return slider.value() * slider._step
+        hatching_names = ("style", "tone", "fill", "color", "spacing", "angle", "density")
 
-            # There is no control for the ink color, only for its opacity:
-            # keep whatever color was set via the API
-            current = self.viewer._hatching_pass
-            rgb = current.color.rgb if current else (0.0, 0.0, 0.0)
-            return dict(
-                style=selected(hatch_styles, self.hatching_style_dropdown),
-                tone=selected(hatch_tones, self.hatching_tone_dropdown),
-                fill=selected(hatch_fills, self.hatching_fill_dropdown),
-                color=(*rgb, value(self.hatching_opacity_slider)),
-                spacing=value(self.hatching_spacing_slider),
-                angle=value(self.hatching_angle_slider),
-                density=value(self.hatching_density_slider),
-            )
+        def hatching_kwargs(**changed):
+            p = self.viewer._hatching_pass
+            if p is not None:
+                kwargs = pass_kwargs(p, hatching_names)
+            else:
+                kwargs = dict(
+                    style=selected(hatch_styles, self.hatching_style_dropdown),
+                    tone=selected(hatch_tones, self.hatching_tone_dropdown),
+                    fill=selected(hatch_fills, self.hatching_fill_dropdown),
+                    color=(0.0, 0.0, 0.0, value(self.hatching_opacity_slider)),
+                    spacing=value(self.hatching_spacing_slider),
+                    angle=value(self.hatching_angle_slider),
+                    density=value(self.hatching_density_slider),
+                )
+            kwargs.update(changed)
+            return kwargs
 
         def sync_angle_enabled():
             # Dots have no direction
             self.hatching_angle_slider.setEnabled(
                 self.hatching_checkbox.isChecked()
-                and selected(hatch_styles, self.hatching_style_dropdown) == "lines"
+                and hatching_kwargs()["style"] == "lines"
             )
 
-        def update_hatching(*args):
+        def update_hatching(**changed):
+            if active("hatching", self.hatching_checkbox):
+                self._apply_effect(
+                    "hatching", self.viewer.set_hatching, **hatching_kwargs(**changed)
+                )
             sync_angle_enabled()
-            if not self.hatching_checkbox.isChecked():
-                return
-            self.viewer.set_hatching(**hatching_kwargs())
+
+        def hatching_opacity(alpha):
+            # There is no control for the ink's color, only for its opacity
+            return (*gfx.Color(hatching_kwargs()["color"]).rgb, alpha)
 
         self.hatching_opacity_slider = self.create_effect_slider(
             "Opacity",
             min=0.05,
             max=1.0,
             step=0.05,
-            value=hatch_pass.color.a if hatch_set else 1.0,
-            parent_layout=self.hatching_section.content_layout,
-            callback=lambda v: update_hatching(),
+            value=1.0,
+            parent_layout=layout,
+            callback=lambda v: update_hatching(color=hatching_opacity(v)),
         )
         self.hatching_spacing_slider = self.create_effect_slider(
             "Spacing",
             min=2,
-            # Wide enough for whatever was set via the API, so that its value
-            # survives touching another control
-            max=max(32, hatch_pass.spacing if hatch_set else 0),
-            # Fine steps, so that values set via the API survive touching
-            # another control without being rounded off
+            max=32,
             step=0.1,
-            value=hatch_pass.spacing if hatch_set else 6,
-            parent_layout=self.hatching_section.content_layout,
-            callback=lambda v: update_hatching(),
+            value=6,
+            parent_layout=layout,
+            callback=lambda v: update_hatching(spacing=v),
         )
         self.hatching_angle_slider = self.create_effect_slider(
             "Angle",
             min=0,
             max=180,
             step=1,
-            value=hatch_pass.angle % 180 if hatch_set else 45,
-            parent_layout=self.hatching_section.content_layout,
-            callback=lambda v: update_hatching(),
+            value=45,
+            parent_layout=layout,
+            callback=lambda v: update_hatching(angle=v),
         )
         self.hatching_density_slider = self.create_effect_slider(
             "Density",
             min=0.0,
-            max=max(3.0, hatch_pass.density if hatch_set else 0),
+            max=3.0,
             step=0.05,
-            value=hatch_pass.density if hatch_set else 1.0,
-            parent_layout=self.hatching_section.content_layout,
-            callback=lambda v: update_hatching(),
+            value=1.0,
+            parent_layout=layout,
+            callback=lambda v: update_hatching(density=v),
         )
 
         hatching_widgets = (
@@ -1839,154 +1950,165 @@ class Controls(AnimationControlsMixin, QtWidgets.QWidget):
             self.hatching_density_slider,
         )
 
-        def toggle_hatching(checked):
-            if checked:
-                self.viewer.set_hatching(**hatching_kwargs())
-            else:
-                self.viewer.set_hatching(False)
-            for widget in hatching_widgets:
-                widget.setEnabled(checked)
-            sync_angle_enabled()  # depends on the style, too
+        connect_toggle(
+            "hatching",
+            self.hatching_checkbox,
+            hatching_widgets,
+            # A pass that was merely switched off comes back as it was
+            on=lambda: self._apply_effect(
+                "hatching", self.viewer.set_hatching, **hatching_kwargs()
+            ),
+            off=lambda: self._apply_effect("hatching", self.viewer.set_hatching, False),
+            after=sync_angle_enabled,  # depends on the style, too
+        )
 
-        for widget in hatching_widgets:
-            widget.setEnabled(hatch_on)
-        sync_angle_enabled()
+        def sync_hatching():
+            p = self.viewer._hatching_pass
+            show_state(self.hatching_checkbox, hatching_widgets, p is not None and p.enabled)
+            if p is not None:
+                self._show_option(hatch_styles, self.hatching_style_dropdown, p.style)
+                self._show_option(hatch_tones, self.hatching_tone_dropdown, p.tone)
+                self._show_option(
+                    hatch_fills, self.hatching_fill_dropdown, p.fill, key=fill_key
+                )
+                self._show_value(self.hatching_opacity_slider, p.color.a)
+                self._show_value(self.hatching_spacing_slider, p.spacing)
+                self._show_value(self.hatching_angle_slider, p.angle % 180)
+                self._show_value(self.hatching_density_slider, p.density)
+            sync_angle_enabled()
 
-        self.hatching_checkbox.toggled.connect(toggle_hatching)
-        for dropdown in (
-            self.hatching_style_dropdown,
-            self.hatching_tone_dropdown,
-            self.hatching_fill_dropdown,
-        ):
-            dropdown.currentIndexChanged.connect(update_hatching)
+        self.hatching_style_dropdown.currentIndexChanged.connect(
+            lambda i: update_hatching(style=hatch_styles[i][1])
+        )
+        self.hatching_tone_dropdown.currentIndexChanged.connect(
+            lambda i: update_hatching(tone=hatch_tones[i][1])
+        )
+        self.hatching_fill_dropdown.currentIndexChanged.connect(
+            lambda i: update_hatching(fill=hatch_fills[i][1])
+        )
+        self._effect_syncs["hatching"] = sync_hatching
 
-        # --- Silhouette ---
-        # If silhouette was already enabled via the API, reflect that here
-        sil_power = 0.0
-        if shaders_available:
-            from .shaders import SilhouetteMeshMaterial
-
+        # --- Silhouette & subsurface scattering ---
+        # Both are a single number on the meshes' materials; the strongest one
+        # in the scene is what the panel shows
+        def materials_of(cls_name, pinned=True):
+            """The materials of class `cls_name` on the meshes in the scene -
+            without those of pinned objects if `pinned=False`."""
+            if not shaders_available:
+                return
+            cls = getattr(shaders, cls_name)
             for vis in self.viewer.scene.children:
-                if isinstance(vis, gfx.Mesh) and isinstance(
-                    vis.material, SilhouetteMeshMaterial
-                ):
-                    sil_power = max(sil_power, vis.material.silhouette)
+                if not isinstance(vis, gfx.Mesh) or not isinstance(vis.material, cls):
+                    continue
+                if pinned or not getattr(vis, "_pinned", False):
+                    yield vis.material
 
-        self.silhouette_section = self.add_effect_section(
+        def material_max(cls_name, attr):
+            return max((getattr(m, attr) for m in materials_of(cls_name)), default=0.0)
+
+        def material_section(name, title, tooltip, label, cls_name, attr, setter, rng):
+            current = material_max(cls_name, attr)
+            section = self.add_effect_section(title, tooltip, checked=current > 0)
+            checkbox = section.checkbox
+            lo, hi, step, default = rng
+            slider = self.create_effect_slider(
+                label,
+                min=lo,
+                max=hi,
+                step=step,
+                value=default,
+                parent_layout=section.content_layout,
+                callback=lambda v: active(name, checkbox)
+                and self._apply_effect(name, setter, v),
+            )
+
+            connect_toggle(
+                name,
+                checkbox,
+                (slider,),
+                on=lambda: self._apply_effect(name, setter, value(slider)),
+                off=lambda: self._apply_effect(name, setter, 0),
+            )
+
+            def sync():
+                current = material_max(cls_name, attr)
+                if show_state(checkbox, (slider,), current > 0):
+                    self._show_value(slider, current)
+
+            self._effect_syncs[name] = sync
+            return section, checkbox, slider
+
+        (
+            self.silhouette_section,
+            self.silhouette_checkbox,
+            self.silhouette_slider,
+        ) = material_section(
+            "silhouette",
             "Silhouette",
             "Emphasize the edges/creases of meshes and make face-on regions "
             "transparent, giving an x-ray-like view of their outlines "
             "(same effect as Neuroglancer's 'silhouette' setting).",
-            checked=sil_power > 0,
-        )
-        self.silhouette_checkbox = self.silhouette_section.checkbox
-
-        self.silhouette_slider = self.create_effect_slider(
             "Power",
-            min=0.5,
-            max=8.0,
-            step=0.1,
-            value=sil_power if sil_power > 0 else 2.0,
-            parent_layout=self.silhouette_section.content_layout,
-            callback=lambda v: self.silhouette_checkbox.isChecked()
-            and self.viewer.set_silhouette(v),
+            "SilhouetteMeshMaterial",
+            "silhouette",
+            self.viewer.set_silhouette,
+            (0.5, 8.0, 0.1, 2.0),
         )
-        self.silhouette_slider.setEnabled(sil_power > 0)
-
-        def toggle_silhouette(checked):
-            slider = self.silhouette_slider
-            self.viewer.set_silhouette(slider.value() * slider._step if checked else 0)
-            slider.setEnabled(checked)
-
-        self.silhouette_checkbox.toggled.connect(toggle_silhouette)
-
-        # --- Subsurface scattering ---
-        # If scattering was already enabled via the API, reflect that here
-        sss_strength = 0.0
-        if shaders_available:
-            from .shaders import SubsurfaceMeshMaterial
-
-            for vis in self.viewer.scene.children:
-                if isinstance(vis, gfx.Mesh) and isinstance(
-                    vis.material, SubsurfaceMeshMaterial
-                ):
-                    sss_strength = max(sss_strength, vis.material.subsurface)
-
-        self.subsurface_section = self.add_effect_section(
+        (
+            self.subsurface_section,
+            self.subsurface_checkbox,
+            self.subsurface_slider,
+        ) = material_section(
+            "subsurface",
             "Subsurface",
             "Let light bleed through meshes instead of stopping at the "
             "surface, so that backlit regions glow and shading eases into "
             "shadow - the look of skin, wax or thin neurites.",
-            checked=sss_strength > 0,
-        )
-        self.subsurface_checkbox = self.subsurface_section.checkbox
-
-        self.subsurface_slider = self.create_effect_slider(
             "Strength",
-            min=0.1,
-            max=3.0,
-            step=0.1,
-            value=sss_strength if sss_strength > 0 else 1.0,
-            parent_layout=self.subsurface_section.content_layout,
-            callback=lambda v: self.subsurface_checkbox.isChecked()
-            and self.viewer.set_subsurface(v),
+            "SubsurfaceMeshMaterial",
+            "subsurface",
+            self.viewer.set_subsurface,
+            (0.1, 3.0, 0.1, 1.0),
         )
-        self.subsurface_slider.setEnabled(sss_strength > 0)
-
-        def toggle_subsurface(checked):
-            slider = self.subsurface_slider
-            self.viewer.set_subsurface(slider.value() * slider._step if checked else 0)
-            slider.setEnabled(checked)
-
-        self.subsurface_checkbox.toggled.connect(toggle_subsurface)
 
         # --- Matcap ---
-        # If a matcap was already applied via the API, reflect that here
-        matcap_presets, current_matcap = [], None
+        matcap_presets = []
         if shaders_available:
-            from .shaders import MATCAP_PRESETS, MatcapMeshMaterial
+            from .shaders import MATCAP_PRESETS
 
             matcap_presets = list(MATCAP_PRESETS)
-            for vis in self.viewer.scene.children:
-                if isinstance(vis, gfx.Mesh) and isinstance(
-                    vis.material, MatcapMeshMaterial
-                ):
-                    current_matcap = getattr(vis.material.matcap, "preset", None)
-                    break
-        matcap_on = current_matcap is not None
+        matcap_options = [
+            (name.replace("_", " ").title(), name) for name in matcap_presets
+        ]
 
         self.matcap_section = self.add_effect_section(
             "Matcap",
             "Shade meshes with a picture of a shaded sphere, indexed by the "
             "surface normal, instead of with the scene's lights. Surface "
             "shape reads very well, but the shading turns with the camera.",
-            checked=matcap_on,
+            checked=next(materials_of("MatcapMeshMaterial"), None) is not None,
         )
         self.matcap_checkbox = self.matcap_section.checkbox
 
-        matcap_row = QtWidgets.QHBoxLayout()
-        matcap_row.addWidget(QtWidgets.QLabel("Preset"))
-        self.matcap_dropdown = QtWidgets.QComboBox()
-        self.matcap_dropdown.addItems(
-            [name.replace("_", " ").title() for name in matcap_presets]
+        self.matcap_dropdown = self.create_effect_dropdown(
+            "Preset",
+            [name for name, _ in matcap_options],
+            0,
+            self.matcap_section.content_layout,
         )
         if shaders_available:
             for i, name in enumerate(matcap_presets):
                 self.matcap_dropdown.setItemData(
                     i, MATCAP_PRESETS[name]["description"], QtCore.Qt.ToolTipRole
                 )
-        if current_matcap in matcap_presets:
-            self.matcap_dropdown.setCurrentIndex(matcap_presets.index(current_matcap))
-        matcap_row.addWidget(self.matcap_dropdown)
-        self.matcap_section.content_layout.addLayout(matcap_row)
 
-        def update_matcap(*args):
-            if not self.matcap_checkbox.isChecked():
-                return
-            self.viewer.set_matcap(
-                matcap_presets[self.matcap_dropdown.currentIndex()],
-                tint=self.matcap_tint_slider.value() * self.matcap_tint_slider._step,
-            )
+        def set_matcap_tint(tint):
+            # Straight on the materials, which leaves everything else about
+            # the matcap - including any overrides set via the API - alone.
+            # Like the viewer's own matcap calls, it leaves pinned objects be.
+            for material in materials_of("MatcapMeshMaterial", pinned=False):
+                material.tint = tint
+            self.viewer._render_stale = True
 
         self.matcap_tint_slider = self.create_effect_slider(
             "Tint",
@@ -1995,57 +2117,58 @@ class Controls(AnimationControlsMixin, QtWidgets.QWidget):
             step=0.05,
             value=1.0,
             parent_layout=self.matcap_section.content_layout,
-            callback=lambda v: update_matcap(),
+            callback=lambda v: active("matcap", self.matcap_checkbox)
+            and set_matcap_tint(v),
         )
         self.matcap_tint_slider.setToolTip(
             "How much of an object's own color tints the matcap: 0 lets the "
             "matcap's colors win, 1 keeps objects distinguishable."
         )
-
         matcap_widgets = (self.matcap_dropdown, self.matcap_tint_slider)
-        for widget in matcap_widgets:
-            widget.setEnabled(matcap_on)
 
-        def toggle_matcap(checked):
-            if checked:
-                # Start from the preset's own tint rather than the slider's
-                preset = matcap_presets[self.matcap_dropdown.currentIndex()]
-                self.viewer.set_matcap(preset)
-                tint = MATCAP_PRESETS[preset].get("tint", 1.0)
-                self.matcap_tint_slider.blockSignals(True)
-                self.matcap_tint_slider.setValue(
-                    round(tint / self.matcap_tint_slider._step)
-                )
-                self.matcap_tint_slider.blockSignals(False)
-            else:
-                self.viewer.set_matcap(None)
-            for widget in matcap_widgets:
-                widget.setEnabled(checked)
+        def apply_matcap_preset(*args):
+            if not active("matcap", self.matcap_checkbox):
+                return
+            # A new preset starts from its own tint, which the slider then
+            # has to show - so sync even though it is our own change
+            self.viewer.set_matcap(selected(matcap_options, self.matcap_dropdown))
 
-        self.matcap_checkbox.toggled.connect(toggle_matcap)
-        self.matcap_dropdown.currentIndexChanged.connect(lambda *_: toggle_matcap(True))
+        connect_toggle(
+            "matcap",
+            self.matcap_checkbox,
+            matcap_widgets,
+            on=apply_matcap_preset,
+            off=lambda: self._apply_effect("matcap", self.viewer.set_matcap, None),
+        )
+
+        def sync_matcap():
+            material = next(materials_of("MatcapMeshMaterial"), None)
+            if show_state(self.matcap_checkbox, matcap_widgets, material is not None):
+                preset = getattr(material.matcap, "preset", None)
+                if preset is not None:
+                    self._show_option(matcap_options, self.matcap_dropdown, preset)
+                self._show_value(self.matcap_tint_slider, material.tint)
+
+        self.matcap_dropdown.currentIndexChanged.connect(apply_matcap_preset)
+        self._effect_syncs["matcap"] = sync_matcap
 
         # --- Depth of field ---
-        # If depth of field was already enabled via the API, reflect that here
         dof_pass = getattr(self.viewer, "_dof_pass", None)
-        dof_on = dof_pass is not None and dof_pass.enabled
-
         self.dof_section = self.add_effect_section(
             "Depth of Field",
             "Blur objects that are closer or farther than the focal plane, "
             "similar to a photographic lens.",
-            checked=dof_on,
+            checked=dof_pass is not None and dof_pass.enabled,
         )
         self.dof_checkbox = self.dof_section.checkbox
 
-        def update_dof_params(*args):
-            dof_pass = getattr(self.viewer, "_dof_pass", None)
-            if dof_pass is None or not self.dof_checkbox.isChecked():
+        def dof_set(**params):
+            """Set parameters straight on the pass - just the ones given."""
+            p = getattr(self.viewer, "_dof_pass", None)
+            if p is None or not active("dof", self.dof_checkbox):
                 return
-            strength = self.dof_strength_slider
-            radius = self.dof_radius_slider
-            dof_pass.aperture = strength.value() * strength._step
-            dof_pass.max_radius = radius.value() * radius._step
+            for name, v in params.items():
+                setattr(p, name, v)
             self.viewer._render_stale = True
 
         self.dof_strength_slider = self.create_effect_slider(
@@ -2053,25 +2176,24 @@ class Controls(AnimationControlsMixin, QtWidgets.QWidget):
             min=0,
             max=300,
             step=1,
-            value=dof_pass.aperture if dof_pass else 100,
+            value=100,
             parent_layout=self.dof_section.content_layout,
-            callback=update_dof_params,
+            callback=lambda v: dof_set(aperture=v),
         )
         self.dof_radius_slider = self.create_effect_slider(
             "Max Blur",
             min=1,
             max=40,
             step=1,
-            value=dof_pass.max_radius if dof_pass else 16,
+            value=16,
             parent_layout=self.dof_section.content_layout,
-            callback=update_dof_params,
+            callback=lambda v: dof_set(max_radius=v),
         )
         # Focus mode: autofocus or a fixed distance
         self._updating_focus_range = False  # guards apply_fixed_focus
-        focus_layout = QtWidgets.QHBoxLayout()
-        focus_layout.addWidget(QtWidgets.QLabel("Focus:"))
-        self.dof_focus_dropdown = QtWidgets.QComboBox()
-        self.dof_focus_dropdown.addItems(["Auto", "Fix"])
+        self.dof_focus_dropdown = self.create_effect_dropdown(
+            "Focus:", ["Auto", "Fix"], 0, self.dof_section.content_layout
+        )
         self.dof_focus_dropdown.setToolTip("How to determine the focal distance.")
         self.dof_focus_dropdown.setItemData(
             0,
@@ -2081,21 +2203,14 @@ class Controls(AnimationControlsMixin, QtWidgets.QWidget):
         self.dof_focus_dropdown.setItemData(
             1, "Focus at a fixed distance from the camera.", QtCore.Qt.ToolTipRole
         )
-        focus_layout.addWidget(self.dof_focus_dropdown)
-        self.dof_section.content_layout.addLayout(focus_layout)
+
+        def fixed_focus():
+            return self.dof_focus_dropdown.currentText() == "Fix"
 
         # In "Fix" mode: a slider to set the focal distance
         def apply_fixed_focus(value):
-            dof_pass = getattr(self.viewer, "_dof_pass", None)
-            if (
-                dof_pass is None
-                or self._updating_focus_range
-                or not self.dof_checkbox.isChecked()
-                or self.dof_focus_dropdown.currentText() != "Fix"
-            ):
-                return
-            dof_pass.focus = value
-            self.viewer._render_stale = True
+            if not self._updating_focus_range and fixed_focus():
+                dof_set(focus=value)
 
         # Wrapped in a QWidget so the whole row can be hidden in "Auto" mode
         self.dof_focus_row = QtWidgets.QWidget()
@@ -2152,13 +2267,6 @@ class Controls(AnimationControlsMixin, QtWidgets.QWidget):
 
         # In "Auto" mode: a slider for how far around the view center to
         # look for a focus target...
-        def update_snap(value):
-            dof_pass = getattr(self.viewer, "_dof_pass", None)
-            if dof_pass is None or not self.dof_checkbox.isChecked():
-                return
-            dof_pass.snap_radius = value
-            self.viewer._render_stale = True
-
         self.dof_snap_row = QtWidgets.QWidget()
         snap_row_layout = QtWidgets.QVBoxLayout(self.dof_snap_row)
         snap_row_layout.setContentsMargins(0, 0, 0, 0)
@@ -2167,9 +2275,9 @@ class Controls(AnimationControlsMixin, QtWidgets.QWidget):
             min=0,
             max=100,
             step=1,
-            value=int(dof_pass.snap_radius) if dof_pass else 0,
+            value=0,
             parent_layout=snap_row_layout,
-            callback=update_snap,
+            callback=lambda v: dof_set(snap_radius=v),
         )
         self.dof_snap_slider.setToolTip(
             "Focus on the closest object within this many pixels of the "
@@ -2184,22 +2292,33 @@ class Controls(AnimationControlsMixin, QtWidgets.QWidget):
         )
         self.dof_section.content_layout.addWidget(self.dof_smooth_checkbox)
 
+        def dof_kwargs(**changed):
+            p = getattr(self.viewer, "_dof_pass", None)
+            if p is not None:
+                # N.B. `smooth` is a duration - not just on/off
+                kwargs = pass_kwargs(
+                    p, ("focus", "aperture", "max_radius", "snap_radius", "smooth")
+                )
+            else:
+                kwargs = dict(
+                    # None = auto-focus on whatever is at the view center
+                    focus=value(self.dof_focus_slider) if fixed_focus() else None,
+                    aperture=value(self.dof_strength_slider),
+                    max_radius=value(self.dof_radius_slider),
+                    smooth=self.dof_smooth_checkbox.isChecked(),
+                    snap_radius=value(self.dof_snap_slider),
+                )
+            kwargs.update(changed)
+            return kwargs
+
         def toggle_smooth(checked):
-            if (
-                getattr(self.viewer, "_dof_pass", None) is None
-                or not self.dof_checkbox.isChecked()
+            if getattr(self.viewer, "_dof_pass", None) is None or not active(
+                "dof", self.dof_checkbox
             ):
                 return  # picked up when depth of field is enabled
-            strength = self.dof_strength_slider
-            radius = self.dof_radius_slider
-            snap = self.dof_snap_slider
             # Route through the API so the keep-alive animation is managed
-            self.viewer.set_depth_of_field(
-                focus=None,
-                aperture=strength.value() * strength._step,
-                max_radius=radius.value() * radius._step,
-                smooth=checked,
-                snap_radius=snap.value() * snap._step,
+            self._apply_effect(
+                "dof", self.viewer.set_depth_of_field, **dof_kwargs(smooth=checked)
             )
 
         # ... and a checkbox to mark the current focal point
@@ -2209,39 +2328,28 @@ class Controls(AnimationControlsMixin, QtWidgets.QWidget):
         )
         self.dof_section.content_layout.addWidget(self.dof_focus_marker_checkbox)
 
-        def switch_focus_mode(*args):
-            fix = self.dof_focus_dropdown.currentText() == "Fix"
+        def show_focus_mode(fix):
+            """Show the widgets that go with a focus mode."""
             self.dof_focus_row.setVisible(fix)
             self.dof_snap_row.setVisible(not fix)
             self.dof_smooth_checkbox.setVisible(not fix)
             self.dof_focus_marker_checkbox.setVisible(not fix)
+
+        def switch_focus_mode(*args):
+            fix = fixed_focus()
+            show_focus_mode(fix)
+            if "dof" in self._syncing:
+                return
             enabled = self.dof_checkbox.isChecked()
             if fix:
                 self._set_dof_focus_marker(False)
                 update_focus_range()
-                slider = self.dof_focus_slider
-                apply_fixed_focus(slider.value() * slider._step)
+                apply_fixed_focus(value(self.dof_focus_slider))
             else:
-                dof_pass = getattr(self.viewer, "_dof_pass", None)
-                if dof_pass is not None and enabled:
-                    dof_pass.focus = None
-                    self.viewer._render_stale = True
+                dof_set(focus=None)
                 self._set_dof_focus_marker(
                     enabled and self.dof_focus_marker_checkbox.isChecked()
                 )
-
-        # Initialize the focus widgets (before connecting any signals)
-        dof_fix = dof_pass is not None and dof_pass.focus is not None
-        self.dof_focus_dropdown.setCurrentIndex(1 if dof_fix else 0)
-        self.dof_focus_row.setVisible(dof_fix)
-        self.dof_snap_row.setVisible(not dof_fix)
-        self.dof_smooth_checkbox.setChecked(
-            dof_pass is not None and dof_pass.smooth > 0
-        )
-        self.dof_smooth_checkbox.setVisible(not dof_fix)
-        self.dof_focus_marker_checkbox.setVisible(not dof_fix)
-        if dof_fix:
-            update_focus_range()
 
         self.dof_focus_dropdown.currentIndexChanged.connect(switch_focus_mode)
         self.dof_smooth_checkbox.toggled.connect(toggle_smooth)
@@ -2260,48 +2368,53 @@ class Controls(AnimationControlsMixin, QtWidgets.QWidget):
             self.dof_smooth_checkbox,
             self.dof_focus_marker_checkbox,
         )
-        for widget in dof_widgets:
-            widget.setEnabled(dof_on)
 
-        def toggle_dof(checked):
-            if checked:
-                fix = self.dof_focus_dropdown.currentText() == "Fix"
-                if fix:
-                    update_focus_range()
-                strength = self.dof_strength_slider
-                radius = self.dof_radius_slider
-                focus = self.dof_focus_slider
-                snap = self.dof_snap_slider
-                # focus=None -> auto-focus on whatever is at the view center
-                self.viewer.set_depth_of_field(
-                    focus=focus.value() * focus._step if fix else None,
-                    aperture=strength.value() * strength._step,
-                    max_radius=radius.value() * radius._step,
-                    smooth=self.dof_smooth_checkbox.isChecked(),
-                    snap_radius=snap.value() * snap._step,
-                )
-                self._set_dof_focus_marker(
-                    not fix and self.dof_focus_marker_checkbox.isChecked()
-                )
-            else:
-                self.viewer.set_depth_of_field(False)
-                self._set_dof_focus_marker(False)
-            for widget in dof_widgets:
-                widget.setEnabled(checked)
+        def dof_on():
+            if fixed_focus():
+                update_focus_range()
+            # A pass that was merely switched off comes back as it was
+            kwargs = dof_kwargs()
+            self._apply_effect("dof", self.viewer.set_depth_of_field, **kwargs)
+            self._set_dof_focus_marker(
+                kwargs["focus"] is None and self.dof_focus_marker_checkbox.isChecked()
+            )
 
-        self.dof_checkbox.toggled.connect(toggle_dof)
+        def dof_off():
+            self._apply_effect("dof", self.viewer.set_depth_of_field, False)
+            self._set_dof_focus_marker(False)
+
+        connect_toggle("dof", self.dof_checkbox, dof_widgets, on=dof_on, off=dof_off)
+
+        def sync_dof():
+            p = getattr(self.viewer, "_dof_pass", None)
+            on = show_state(self.dof_checkbox, dof_widgets, p is not None and p.enabled)
+            if p is None:
+                show_focus_mode(fixed_focus())
+                return
+            self._show_value(self.dof_strength_slider, p.aperture)
+            self._show_value(self.dof_radius_slider, p.max_radius)
+            self._show_value(self.dof_snap_slider, p.snap_radius)
+            self.dof_smooth_checkbox.setChecked(p.smooth > 0)
+            fix = p.focus is not None
+            self.dof_focus_dropdown.setCurrentIndex(1 if fix else 0)
+            show_focus_mode(fix)
+            if fix:
+                update_focus_range()
+            # The marker goes with auto focus, as when switched on in the panel
+            self._set_dof_focus_marker(
+                on and not fix and self.dof_focus_marker_checkbox.isChecked()
+            )
+
+        self._effect_syncs["dof"] = sync_dof
 
         # --- Tone mapping ---
-        # If tone mapping was already enabled via the API, reflect that here
         tonemap_pass = getattr(self.viewer, "_tonemap_pass", None)
-        tonemap_on = tonemap_pass is not None and tonemap_pass.enabled
-
         self.tonemap_section = self.add_effect_section(
             "Tone Mapping",
             "Compress the rendered high dynamic range image into what the "
             "display can show, so that bright regions roll off smoothly "
             "instead of clipping to flat white. Also sets the exposure.",
-            checked=tonemap_on,
+            checked=tonemap_pass is not None and tonemap_pass.enabled,
         )
         self.tonemap_checkbox = self.tonemap_section.checkbox
 
@@ -2310,44 +2423,45 @@ class Controls(AnimationControlsMixin, QtWidgets.QWidget):
             from .shaders import TONEMAP_MODES
 
             tonemap_modes = list(TONEMAP_MODES)
+        tonemap_options = [(name.title(), name) for name in tonemap_modes]
 
-        tonemap_row = QtWidgets.QHBoxLayout()
-        tonemap_row.addWidget(QtWidgets.QLabel("Curve"))
-        self.tonemap_dropdown = QtWidgets.QComboBox()
-        self.tonemap_dropdown.addItems([name.title() for name in tonemap_modes])
-        if "aces" in tonemap_modes:
-            self.tonemap_dropdown.setCurrentIndex(tonemap_modes.index("aces"))
-        if tonemap_on and tonemap_pass.mode in tonemap_modes:
-            self.tonemap_dropdown.setCurrentIndex(
-                tonemap_modes.index(tonemap_pass.mode)
-            )
-        tonemap_row.addWidget(self.tonemap_dropdown)
-        self.tonemap_section.content_layout.addLayout(tonemap_row)
+        self.tonemap_dropdown = self.create_effect_dropdown(
+            "Curve",
+            [name for name, _ in tonemap_options],
+            tonemap_modes.index("aces") if "aces" in tonemap_modes else 0,
+            self.tonemap_section.content_layout,
+        )
 
-        def update_tonemap(*args):
-            if not self.tonemap_checkbox.isChecked():
-                return
-            self.viewer.set_tonemapping(
-                tonemap_modes[self.tonemap_dropdown.currentIndex()],
-                # The slider is in stops, which is how exposure is normally
-                # thought about: +1 is twice as bright
-                exposure=2.0
-                ** (
-                    self.tonemap_exposure_slider.value()
-                    * self.tonemap_exposure_slider._step
-                ),
-                white_point=self.tonemap_white_slider.value()
-                * self.tonemap_white_slider._step,
-            )
+        def tonemap_kwargs(**changed):
+            p = getattr(self.viewer, "_tonemap_pass", None)
+            if p is not None:
+                kwargs = pass_kwargs(p, ("mode", "exposure", "white_point"))
+            else:
+                kwargs = dict(
+                    mode=selected(tonemap_options, self.tonemap_dropdown),
+                    # The slider is in stops, which is how exposure is
+                    # normally thought about: +1 is twice as bright
+                    exposure=2.0 ** value(self.tonemap_exposure_slider),
+                    white_point=value(self.tonemap_white_slider),
+                )
+            kwargs.update(changed)
+            return kwargs
+
+        def update_tonemap(**changed):
+            if active("tonemap", self.tonemap_checkbox):
+                kwargs = tonemap_kwargs(**changed)
+                self._apply_effect(
+                    "tonemap", self.viewer.set_tonemapping, kwargs.pop("mode"), **kwargs
+                )
 
         self.tonemap_exposure_slider = self.create_effect_slider(
             "Exposure",
             min=-3.0,
             max=3.0,
             step=0.25,
-            value=tonemap_pass.stops if tonemap_on else 0.0,
+            value=0.0,
             parent_layout=self.tonemap_section.content_layout,
-            callback=lambda v: update_tonemap(),
+            callback=lambda v: update_tonemap(exposure=2.0**v),
         )
         self.tonemap_exposure_slider.setToolTip(
             "Exposure in stops: +1 is twice as bright, -1 half as bright."
@@ -2357,9 +2471,9 @@ class Controls(AnimationControlsMixin, QtWidgets.QWidget):
             min=1.0,
             max=16.0,
             step=0.5,
-            value=tonemap_pass.white_point if tonemap_on else 4.0,
+            value=4.0,
             parent_layout=self.tonemap_section.content_layout,
-            callback=lambda v: update_tonemap(),
+            callback=lambda v: update_tonemap(white_point=v),
         )
         self.tonemap_white_slider.setToolTip(
             'The input value that maps to white. Only used by the "Reinhard" '
@@ -2371,20 +2485,30 @@ class Controls(AnimationControlsMixin, QtWidgets.QWidget):
             self.tonemap_exposure_slider,
             self.tonemap_white_slider,
         )
-        for widget in tonemap_widgets:
-            widget.setEnabled(tonemap_on)
 
-        def toggle_tonemap(checked):
-            if checked:
-                update_tonemap()
-            else:
-                self.viewer.set_tonemapping(None)
-                self.viewer._render_stale = True
-            for widget in tonemap_widgets:
-                widget.setEnabled(checked)
+        connect_toggle(
+            "tonemap",
+            self.tonemap_checkbox,
+            tonemap_widgets,
+            on=update_tonemap,
+            off=lambda: self._apply_effect("tonemap", self.viewer.set_tonemapping, None),
+        )
 
-        self.tonemap_checkbox.toggled.connect(toggle_tonemap)
-        self.tonemap_dropdown.currentIndexChanged.connect(lambda *_: update_tonemap())
+        def sync_tonemap():
+            p = getattr(self.viewer, "_tonemap_pass", None)
+            if show_state(self.tonemap_checkbox, tonemap_widgets, p is not None and p.enabled):
+                self._show_option(tonemap_options, self.tonemap_dropdown, p.mode)
+                self._show_value(self.tonemap_exposure_slider, p.stops)
+                self._show_value(self.tonemap_white_slider, p.white_point)
+
+        self.tonemap_dropdown.currentIndexChanged.connect(
+            lambda i: update_tonemap(mode=tonemap_options[i][1])
+        )
+        self._effect_syncs["tonemap"] = sync_tonemap
+
+        # Show what is in place right now
+        for name in self._effect_syncs:
+            self.sync_effect(name)
 
         if not shaders_available:
             import pygfx
@@ -2412,16 +2536,17 @@ class Controls(AnimationControlsMixin, QtWidgets.QWidget):
 
         self.effects_layout.addStretch(1)
 
-    def _fit_ao_radius_slider(self):
+    def _fit_ao_radius_slider(self, current=None):
         """(Re-)fit the ambient occlusion radius slider to the scene.
 
         The radius is in world units, so a fixed range is useless - it has to
-        track the scene. Whatever the user dialled in is kept; otherwise we
-        snap to the same default the viewer derives.
+        track the scene. Shows `current` if given; otherwise whatever the user
+        dialled in is kept, or we snap to the same default the viewer derives.
         """
         slider = self.ao_radius_slider
         default = self.viewer._default_ao_radius()
-        current = slider.value() * slider._step if self._ao_radius_touched else default
+        if current is None:
+            current = self._slider_value(slider) if self._ao_radius_touched else default
         # Cover a good range around the default without ever cutting off the
         # value that is currently set
         hi = max(default * 4, current)
@@ -2438,15 +2563,66 @@ class Controls(AnimationControlsMixin, QtWidgets.QWidget):
         finally:
             self._updating_ao_radius = False
 
-    def sync_ao_radius(self):
-        """Follow the viewer's occlusion radius after it re-derived one.
+    def sync_effect(self, name):
+        """Show the viewer's current settings for one of the effect sections.
 
-        The viewer keeps the radius in step with the scene unless the user
-        pinned one (see `Viewer._update_ao_radius`) - this keeps the slider
-        from going stale as objects are added or removed.
+        The viewer calls this whenever an effect is changed via the API (see
+        `Viewer._sync_controls`), so that the panel does not go stale while it
+        is open. Changes the panel applies itself are skipped: its widgets
+        already show them.
         """
-        if not self._ao_radius_touched:
-            self._fit_ao_radius_slider()
+        func = self._effect_syncs.get(name)
+        if func is None or name in self._applying:
+            return
+        self._syncing.add(name)
+        try:
+            func()
+        finally:
+            self._syncing.discard(name)
+
+    def _apply_effect(self, name, func, *args, **kwargs):
+        """Apply a change made in section `name`, without syncing back to it."""
+        self._applying.add(name)
+        try:
+            return func(*args, **kwargs)
+        finally:
+            self._applying.discard(name)
+
+    @staticmethod
+    def _slider_value(slider):
+        """The value an effect slider is at (its ticks times its step)."""
+        return slider.value() * slider._step
+
+    @staticmethod
+    def _selected(options, dropdown):
+        """The value picked in a dropdown made from `(name, value)` options."""
+        return options[dropdown.currentIndex()][1]
+
+    @staticmethod
+    def _show_value(slider, value):
+        """Show `value` on an effect slider, widening its range rather than clip."""
+        tick = round(value / slider._step)
+        slider.setMinimum(min(slider.minimum(), tick))
+        slider.setMaximum(max(slider.maximum(), tick))
+        slider.setValue(tick)
+
+    @staticmethod
+    def _show_option(options, dropdown, value, key=lambda v: v):
+        """Select `value` in a dropdown made from `(name, value)` options.
+
+        A value that is none of them gets a "Custom" entry (replacing an
+        earlier one), so that touching another control does not replace it.
+        """
+        for i, (_, v) in enumerate(options):
+            if key(v) == key(value):
+                dropdown.setCurrentIndex(i)
+                return
+        if options[-1][0] == "Custom":
+            options[-1] = ("Custom", value)
+        else:
+            options.append(("Custom", value))
+            dropdown.addItem("Custom")
+        dropdown.setCurrentIndex(len(options) - 1)
 
     def _set_dof_focus_marker(self, visible):
         """Show/hide a marker tracking the depth-of-field focal point."""
