@@ -1200,7 +1200,7 @@ def test_jitter_sequence():
 
 def _thin_scene(**kwargs):
     """Thin rods at an angle: detail narrower than a pixel."""
-    v = oc.Viewer(offscreen=True, size=(200, 200), shadows=False, **kwargs)
+    v = oc.Viewer(offscreen=True, size=(100, 100), shadows=False, **kwargs)
     v.set_bgcolor("w")
     for i in range(5):
         rod = tm.creation.cylinder(radius=0.004, height=2)
@@ -1226,8 +1226,8 @@ def test_accumulation_smooths_thin_detail():
         v.screenshot(filename=None, pixel_ratio=1, supersample=4, alpha=False)
     )[..., :3].astype(float)
     plain = _frame(v)
-    v.set_accumulation(frames=16)
-    for _ in range(16):
+    v.set_accumulation(frames=8)
+    for _ in range(8):
         accumulated = _frame(v)
     assert v._accum_pass.converged
     near = reference.min(-1) < 250
@@ -1245,7 +1245,7 @@ def test_accumulation_restarts(sphere_viewer):
     accum = v._accum_pass
     for _ in range(6):
         _frame(v)
-    assert accum.converged and accum.index == 6
+    assert accum.converged and accum.count == 4
 
     v.camera.local.position = v.camera.local.position + np.array([0.01, 0, 0])
     _frame(v)
@@ -1291,7 +1291,9 @@ def test_accumulation_leaves_screenshots_alone(sphere_viewer):
     for _ in range(5):
         _frame(v)
     assert np.array_equal(shot(), before)
-    assert not v._accum_pass.bypass  # ... and it is back on afterwards
+    # ... and the average simply goes on afterwards
+    _frame(v)
+    assert v._accumulating() is not None and v._accum_pass.count >= 1
 
 
 def test_accumulation_errors(viewer):

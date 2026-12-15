@@ -668,7 +668,6 @@ class Viewer:
         self._hatching_pass = None
         self._edl_pass = None
         self._accum_pass = None
-        self._accum_sig = None  # the camera the average was started for
         self._tonemap_pass = None
         # Image-based lighting; see `Viewer.set_environment`
         self._env_map = None
@@ -771,7 +770,8 @@ class Viewer:
         # Now check if we need to render the scene. `sig_before` is the camera
         # as it stands going into this frame; we compare it against the camera
         # coming out of the render further down.
-        if rm == "reactive" or self._linked:
+        accum = self._accumulating()
+        if rm == "reactive" or self._linked or accum is not None:
             sig_before = self._camera_sig()
         else:
             sig_before = None
@@ -789,9 +789,7 @@ class Viewer:
         else:
             render = rm != "active_window" or self._window_is_active()
 
-        # Temporal accumulation keeps rendering until its average has settled
-        accum = self._accumulating()
-        if accum is not None and rm == "reactive" and not accum.converged:
+        if rm == "reactive" and self._accum_settling():
             render = True
 
         if render:
@@ -837,7 +835,8 @@ class Viewer:
                 moved = sig_after != sig_before or sig_before != self._last_camera_sig
                 self._last_camera_sig = sig_after
 
-                if rm == "reactive":
+                # (Temporal accumulation also needs to know, to restart)
+                if rm == "reactive" or accum is not None:
                     self._render_stale = sig_after != sig_before
 
                 # Our controller drives the cameras of linked viewers directly
@@ -1019,34 +1018,35 @@ class Viewer:
         the canvas awake for them would defeat the whole trigger.
 
         """
-        if self._render_trigger != "reactive" or self._has_active_animations():
+        if (
+            self._render_trigger != "reactive"
+            or self._has_active_animations()
+            or self._accum_settling()
+        ):
             self._request_draw()
-        elif (accum := self._accumulating()) is not None and not accum.converged:
-            self._request_draw()  # the average is still settling
 
     def _accumulating(self):
         """The temporal accumulation pass, if it is in use right now."""
         accum = self._accum_pass
-        if accum is None or not accum.enabled or accum.bypass:
-            return None
-        return accum
+        return accum if accum is not None and accum.enabled else None
 
-    def _prepare_accumulation(self, accum, sig=None):
+    def _accum_settling(self):
+        """Whether temporal accumulation still needs frames to settle."""
+        accum = self._accumulating()
+        return accum is not None and not accum.converged
+
+    def _prepare_accumulation(self, accum, sig):
         """Restart the average if anything changed, and shift the camera.
 
         Anything that changes the picture flags the scene as stale, and a
         moved camera shows in its fingerprint; either means the average so
         far is of a different image. See `octarine.shaders.accumulate`.
         """
-        from .shaders.accumulate import jitter
-
-        sig = self._camera_sig() if sig is None else sig
-        if self._render_stale or sig != self._accum_sig:
+        if self._render_stale or sig != self._last_camera_sig:
             accum.reset()
-        self._accum_sig = sig
 
         # The shift, from pixels to logical units as the camera wants them
-        jx, jy = jitter(accum.index, accum.frames)
+        jx, jy = accum.offset()
         if jx or jy:
             w, h = self.renderer.logical_size
             pr = self.renderer.pixel_ratio
@@ -5271,8 +5271,7 @@ class Viewer:
             self._accum_pass = AccumulationPass(frames=frames)
             self._add_effect_pass(self._accum_pass, EFFECT_STAGES["accumulate"])
         else:
-            self._accum_pass.frames = frames
-            self._accum_pass.reset()
+            _update_pass(self._accum_pass, {"frames": frames})
         self._accum_pass.enabled = True
 
     @update_viewer(legend=False, bounds=False)
@@ -5749,10 +5748,10 @@ class Viewer:
         self._render_trigger = "continuous"
 
         # A screenshot is one frame, supersampled to its own spec: averaging
-        # it with the frames on screen (of another size, too) makes no sense
-        accum = self._accum_pass
-        if accum is not None:
-            accum.bypass = True
+        # it with the frames on screen makes no sense. After a restart the
+        # first frame is neither shifted nor blended, i.e. a plain one.
+        if self._accum_pass is not None:
+            self._accum_pass.reset()
 
         try:
             self.renderer.pixel_ratio = out_ratio * supersample
@@ -5774,8 +5773,6 @@ class Viewer:
             for effect_pass, param, value in scaled:
                 setattr(effect_pass, param, value)
             self.renderer._pixel_scale, self.renderer._pixel_ratio = opr
-            if accum is not None:
-                accum.bypass = False  # ... which also restarts the average
             if alpha:
                 self._background.visible = vis
             if size:

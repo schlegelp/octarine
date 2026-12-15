@@ -46,6 +46,7 @@ from pygfx.renderers.wgpu.engine.effectpasses import FullQuadPass
 # Depth reading, view-space positions and (reconstructed) view-space normals.
 # Shared with the outline pass; both bind `depthTex` and carry a
 # `projection_transform_inv` uniform.
+from ._textures import create_texture_pair
 from .depth_wgsl import DEPTH_WGSL, VIEW_POS_WGSL, VIEW_NORMAL_WGSL
 
 
@@ -463,17 +464,9 @@ class AmbientOcclusionPass(EffectPass):
 
     def _create_textures(self, size, format):
         """(Re-)create the two off-screen textures: occlusion + bounced light."""
-        self._ao_textures = tuple(
-            self._device.create_texture(
-                size=(size[0], size[1], 1),
-                format=format,
-                usage=wgpu.TextureUsage.RENDER_ATTACHMENT
-                | wgpu.TextureUsage.TEXTURE_BINDING,
-                dimension=wgpu.TextureDimension.d2,
-            )
-            for _ in range(2)
+        self._ao_textures, self._ao_views = create_texture_pair(
+            self._device, size, format
         )
-        self._ao_views = tuple(t.create_view() for t in self._ao_textures)
         self._ao_size = (size, format)
 
     def render(self, command_encoder, color_tex, depth_tex, target_tex):

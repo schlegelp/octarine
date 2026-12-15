@@ -20,10 +20,10 @@ object edited directly) still fades in within about `frames` frames rather
 than being averaged away.
 """
 
-import wgpu
-
-from pygfx.renderers.wgpu import CopyPass, EffectPass
+from pygfx.renderers.wgpu import EffectPass
 from pygfx.renderers.wgpu.engine.effectpasses import FullQuadPass
+
+from ._textures import create_texture_pair
 
 
 def _halton(index, base):
@@ -66,17 +66,27 @@ class AccumulationPass(EffectPass):
     USES_DEPTH = False
 
     class _BlendPass(FullQuadPass):
-        """Blend the new frame into the running average."""
+        """Blend the new frame into the running average.
+
+        Writes the result twice in one go: to the output, and to the history
+        texture the next frame blends into.
+        """
 
         uniform_type = dict(weight="f4")
 
         wgsl = """
+            struct BlendOut {
+                @location(0) color: vec4<f32>,
+                @location(1) history: vec4<f32>,
+            };
+
             @fragment
-            fn fs_main(varyings: Varyings) -> @location(0) vec4<f32> {
+            fn fs_main(varyings: Varyings) -> BlendOut {
                 let idx = vec2i(varyings.position.xy);
                 let color = textureLoad(colorTex, idx, 0);
                 let history = textureLoad(historyTex, idx, 0);
-                return mix(history, color, u_effect.weight);
+                let blended = mix(history, color, u_effect.weight);
+                return BlendOut(blended, blended);
             }
         """
 
@@ -84,14 +94,10 @@ class AccumulationPass(EffectPass):
         super().__init__()
         self.frames = frames
         self._blend_pass = self._BlendPass()
-        self._copy_pass = CopyPass()
-        self._textures = ()
-        self._views = ()
+        self._textures = self._views = ()
         self._key = None  # (size, format) the textures were made for
-        self._count = 0  # frames averaged since the last restart
-        self._index = 0  # frames rendered since then, for `jitter`
+        self._index = 0  # frames rendered since the last restart
         self._front = 0  # which of the two textures holds the average
-        self.bypass = False
 
     @property
     def frames(self):
@@ -108,77 +114,47 @@ class AccumulationPass(EffectPass):
     @property
     def count(self):
         """How many frames have been averaged since the last restart."""
-        return self._count
-
-    @property
-    def index(self):
-        """How many frames have been rendered since the last restart.
-
-        Unlike `count` this keeps going once the average has converged, so
-        that the shifts keep cycling (see `jitter`) instead of settling on
-        one - which an exponential average would slowly drift towards.
-        """
-        return self._index
+        return min(self._index, self._frames)
 
     @property
     def converged(self):
         """Whether more frames would no longer improve the image."""
-        return self._count >= self._frames
+        return self._index >= self._frames
 
-    @property
-    def bypass(self):
-        """If True, frames are passed through unchanged (e.g. screenshots)."""
-        return self._bypass
+    def offset(self):
+        """The sub-pixel shift for the next frame, in pixels (see `jitter`).
 
-    @bypass.setter
-    def bypass(self, value):
-        self._bypass = bool(value)
-        self.reset()
+        Frames keep being counted once the average has converged, so that
+        the shifts keep cycling instead of settling on one - which an
+        exponential average would slowly drift towards.
+        """
+        return jitter(self._index, self._frames)
 
     def reset(self):
         """Start the average over: the next frame replaces it."""
-        self._count = 0
         self._index = 0
 
-    def _create_textures(self, size, format):
-        """(Re-)create the two textures the average ping-pongs between."""
-        self._textures = tuple(
-            self._device.create_texture(
-                size=(size[0], size[1], 1),
-                format=format,
-                usage=wgpu.TextureUsage.RENDER_ATTACHMENT
-                | wgpu.TextureUsage.TEXTURE_BINDING,
-                dimension=wgpu.TextureDimension.d2,
-            )
-            for _ in range(2)
-        )
-        self._views = tuple(t.create_view() for t in self._textures)
-        self._key = (size, format)
-
     def render(self, command_encoder, color_tex, depth_tex, target_tex):
-        if self._bypass:
-            self._copy_pass.render(command_encoder, color_tex, None, target_tex)
-            return
-
         key = (tuple(color_tex.texture.size[:2]), color_tex.texture.format)
         if key != self._key:
-            self._create_textures(*key)
+            self._textures, self._views = create_texture_pair(self._device, *key)
+            self._key = key
             self.reset()  # nothing to average with at a new size
 
         # All frames so far count the same, until there are `frames` of them
-        weight = 1.0 / (min(self._count, self._frames - 1) + 1)
+        self._blend_pass._uniform_data["weight"] = 1.0 / min(
+            self._index + 1, self._frames
+        )
         back = 1 - self._front
-        self._blend_pass._uniform_data["weight"] = weight
         self._blend_pass.render(
             command_encoder,
             colorTex=color_tex,
             historyTex=self._views[self._front],
-            targetTex=self._views[back],
+            targetTex=target_tex,
+            targetHistory=self._views[back],
         )
         self._front = back
-        self._count = min(self._count + 1, self._frames)
         self._index += 1
-        self._copy_pass.render(command_encoder, self._views[back], None, target_tex)
 
     def __repr__(self):
         return (
