@@ -29,12 +29,11 @@ outlined nor occlude an outline.
 
 import pygfx as gfx
 
-from pygfx.renderers.wgpu import CopyPass, EffectPass
-
+from .depth_pass import DepthEffectPass, physical_rgba
 from .depth_wgsl import DEPTH_WGSL, VIEW_POS_WGSL, VIEW_NORMAL_WGSL
 
 
-class OutlinePass(EffectPass):
+class OutlinePass(DepthEffectPass):
     """An outline (edge detection) post-processing pass.
 
     Finds silhouettes and creases in the depth buffer and draws them in
@@ -67,13 +66,9 @@ class OutlinePass(EffectPass):
 
     """
 
-    USES_DEPTH = True
-
     uniform_type = dict(
-        EffectPass.uniform_type,
-        projection_transform_inv="4x4xf4",
+        DepthEffectPass.uniform_type,
         color="4xf4",
-        ortho_scale="f4",
         depth_threshold="f4",
         normal_threshold="f4",
         debug="f4",
@@ -185,14 +180,12 @@ class OutlinePass(EffectPass):
         normal_threshold=0.3,
         debug=False,
     ):
-        super().__init__()
-        self.camera = camera
+        super().__init__(camera)
         self.color = color
         self.thickness = thickness
         self.depth_threshold = depth_threshold
         self.normal_threshold = normal_threshold
         self.debug = debug
-        self._copy_pass = None  # only used if there is no depth buffer
 
     @property
     def color(self):
@@ -202,15 +195,7 @@ class OutlinePass(EffectPass):
     @color.setter
     def color(self, value):
         self._color = gfx.Color(value)
-        # Effect passes see the linear (physical) image - the sRGB encode
-        # only happens in pygfx's final composition step - so the color has
-        # to go into the uniform linearized. The shaders' `srgb2physical()`
-        # is not available here; this is the same conversion.
-        rgb = [
-            c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
-            for c in self._color.rgb
-        ]
-        self._uniform_data["color"] = (*rgb, self._color.a)
+        self._uniform_data["color"] = physical_rgba(self._color)
 
     @property
     def thickness(self):
@@ -259,29 +244,6 @@ class OutlinePass(EffectPass):
     @debug.setter
     def debug(self, value):
         self._uniform_data["debug"] = float(bool(value))
-
-    def render(self, command_encoder, color_tex, depth_tex, target_tex):
-        if depth_tex is None:
-            # Nothing was rendered with depth - pass the image through
-            if self._copy_pass is None:
-                self._copy_pass = CopyPass()
-            self._copy_pass.render(command_encoder, color_tex, None, target_tex)
-            return
-
-        # The camera matrices are only final at render time
-        self._uniform_data["projection_transform_inv"] = (
-            self.camera.projection_matrix_inverse.T
-        )
-        if getattr(self.camera, "fov", 0) == 0:
-            # Orthographic: scale the threshold by the visible view height
-            zoom = getattr(self.camera, "zoom", 1) or 1
-            self._uniform_data["ortho_scale"] = (
-                abs(float(self.camera.height) / zoom) or 1.0
-            )
-        else:
-            self._uniform_data["ortho_scale"] = 0.0
-
-        super().render(command_encoder, color_tex, depth_tex, target_tex)
 
     def __repr__(self):
         return (

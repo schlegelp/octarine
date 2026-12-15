@@ -1512,6 +1512,165 @@ class Controls(AnimationControlsMixin, QtWidgets.QWidget):
         self.outline_checkbox.toggled.connect(toggle_outline)
         self.outline_color_dropdown.currentIndexChanged.connect(update_outline)
 
+        # --- Halo ---
+        # If halos were already enabled via the API, reflect that here
+        halo_pass = getattr(self.viewer, "_halo_pass", None)
+        halo_on = halo_pass is not None and halo_pass.enabled
+
+        self.halo_section = self.add_effect_section(
+            "Halo",
+            "Paint a band of color behind objects, without drawing over the "
+            "objects themselves. Makes thin or pale objects stand out - e.g. "
+            "neurons on a white background - and shows which of two "
+            "overlapping objects is in front.",
+            checked=halo_on,
+        )
+        self.halo_checkbox = self.halo_section.checkbox
+
+        # "Auto" takes each object's own color, darkened; the API takes any
+        # color (see `Viewer.set_halo`)
+        halo_colors = [
+            ("Black", "#000"),
+            ("White", "#fff"),
+            ("Grey", "#888"),
+            ("Object color", "auto"),
+        ]
+
+        def norm(c):
+            # N.B. not `c == "auto"`: comparing a `gfx.Color` to a string
+            # makes pygfx parse the string as a color
+            return c if isinstance(c, str) and c == "auto" else gfx.Color(c).hex.lower()
+
+        # A color set via the API that is none of the above gets an entry of
+        # its own, so that touching another control does not replace it
+        if halo_on and norm(halo_pass.color) not in [norm(c) for _, c in halo_colors]:
+            halo_colors.append(("Custom", halo_pass.color.hex))
+
+        def halo_color():
+            return halo_colors[self.halo_color_dropdown.currentIndex()][1]
+
+        def halo_kwargs():
+            def value(slider):
+                return slider.value() * slider._step
+
+            color = halo_color()
+            if color != "auto":
+                color = (*gfx.Color(color).rgb, value(self.halo_opacity_slider))
+            # There is no control for the depth threshold: keep whatever was
+            # set via the API
+            current = self.viewer._halo_pass
+            return dict(
+                color=color,
+                thickness=value(self.halo_thickness_slider),
+                softness=value(self.halo_softness_slider),
+                depth_threshold=current.depth_threshold if current else 0.02,
+                background_only=self.halo_background_checkbox.isChecked(),
+                debug=self.halo_debug_checkbox.isChecked(),
+            )
+
+        def sync_opacity_enabled():
+            # The opacity is part of the color, which "auto" does not have
+            self.halo_opacity_slider.setEnabled(
+                self.halo_checkbox.isChecked() and halo_color() != "auto"
+            )
+
+        def update_halo(*args):
+            sync_opacity_enabled()
+            if not self.halo_checkbox.isChecked():
+                return
+            self.viewer.set_halo(**halo_kwargs())
+
+        halo_color_row = QtWidgets.QHBoxLayout()
+        halo_color_row.addWidget(QtWidgets.QLabel("Color"))
+        self.halo_color_dropdown = QtWidgets.QComboBox()
+        self.halo_color_dropdown.addItems([name for name, _ in halo_colors])
+        if halo_on:
+            # Reflect the color that is currently in place
+            for i, (_, value) in enumerate(halo_colors):
+                if norm(value) == norm(halo_pass.color):
+                    self.halo_color_dropdown.setCurrentIndex(i)
+                    break
+        halo_color_row.addWidget(self.halo_color_dropdown)
+        self.halo_section.content_layout.addLayout(halo_color_row)
+
+        self.halo_opacity_slider = self.create_effect_slider(
+            "Opacity",
+            min=0.05,
+            max=1.0,
+            step=0.05,
+            value=(
+                halo_pass.color.a
+                if halo_on and not isinstance(halo_pass.color, str)
+                else 1.0
+            ),
+            parent_layout=self.halo_section.content_layout,
+            callback=lambda v: update_halo(),
+        )
+        # The same range as the API, so that its values survive the round trip
+        self.halo_thickness_slider = self.create_effect_slider(
+            "Thickness",
+            min=0.5,
+            max=16,
+            step=0.5,
+            value=halo_pass.thickness if halo_on else 2,
+            parent_layout=self.halo_section.content_layout,
+            callback=lambda v: update_halo(),
+        )
+        self.halo_softness_slider = self.create_effect_slider(
+            "Softness",
+            min=0.0,
+            max=1.0,
+            step=0.05,
+            value=halo_pass.softness if halo_on else 0.0,
+            parent_layout=self.halo_section.content_layout,
+            callback=lambda v: update_halo(),
+        )
+
+        self.halo_background_checkbox = QtWidgets.QCheckBox("Background only")
+        self.halo_background_checkbox.setToolTip(
+            "Draw the halo on the background only, not on objects further "
+            "back. Keeps dense scenes from filling up with halos."
+        )
+        self.halo_background_checkbox.setChecked(
+            halo_pass.background_only if halo_on else False
+        )
+        self.halo_background_checkbox.toggled.connect(update_halo)
+        self.halo_section.content_layout.addWidget(self.halo_background_checkbox)
+
+        self.halo_debug_checkbox = QtWidgets.QCheckBox("Show halo only")
+        self.halo_debug_checkbox.setToolTip(
+            "Render the halo as white on black instead of drawing it over "
+            "the scene."
+        )
+        self.halo_debug_checkbox.setChecked(halo_pass.debug if halo_on else False)
+        self.halo_debug_checkbox.toggled.connect(update_halo)
+        self.halo_section.content_layout.addWidget(self.halo_debug_checkbox)
+
+        halo_widgets = (
+            self.halo_color_dropdown,
+            self.halo_opacity_slider,
+            self.halo_thickness_slider,
+            self.halo_softness_slider,
+            self.halo_background_checkbox,
+            self.halo_debug_checkbox,
+        )
+
+        def toggle_halo(checked):
+            if checked:
+                self.viewer.set_halo(**halo_kwargs())
+            else:
+                self.viewer.set_halo(False)
+            for widget in halo_widgets:
+                widget.setEnabled(checked)
+            sync_opacity_enabled()  # depends on the color, too
+
+        for widget in halo_widgets:
+            widget.setEnabled(halo_on)
+        sync_opacity_enabled()
+
+        self.halo_checkbox.toggled.connect(toggle_halo)
+        self.halo_color_dropdown.currentIndexChanged.connect(update_halo)
+
         # --- Silhouette ---
         # If silhouette was already enabled via the API, reflect that here
         sil_power = 0.0
@@ -2050,6 +2209,7 @@ class Controls(AnimationControlsMixin, QtWidgets.QWidget):
                 self.env_section,
                 self.ao_section,
                 self.outline_section,
+                self.halo_section,
                 self.silhouette_section,
                 self.subsurface_section,
                 self.matcap_section,

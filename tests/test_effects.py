@@ -1,4 +1,4 @@
-"""Tests for the environment (IBL), tone mapping, outline and matcap effects."""
+"""Tests for the environment (IBL), tone mapping, outline, halo and matcap effects."""
 
 import os
 import pytest
@@ -13,6 +13,7 @@ from octarine.shaders import (
     ENVIRONMENT_PRESETS,
     MATCAP_PRESETS,
     TONEMAP_MODES,
+    HaloPass,
     MatcapMeshMaterial,
     OutlinePass,
     ToneMappingPass,
@@ -304,16 +305,19 @@ def test_effects_survive_cycling(scene_viewer):
         scene_viewer.set_environment("studio")
         scene_viewer.set_matcap("gold")
         scene_viewer.set_outline()
+        scene_viewer.set_halo()
         scene_viewer.set_tonemapping()
         scene_viewer.set_environment(None)
         scene_viewer.set_matcap(None)
         scene_viewer.set_outline(False)
+        scene_viewer.set_halo(False)
         scene_viewer.set_tonemapping(None)
 
     assert type(scene_viewer.objects["sphere"][0].material) is gfx.MeshPhongMaterial
     assert [light.intensity for light in scene_viewer.lights] == pytest.approx(lights)
     names = [type(p).__name__ for p in scene_viewer.renderer.effect_passes]
     assert names.count("OutlinePass") == 1
+    assert names.count("HaloPass") == 1
     assert "ToneMappingPass" not in names
 
 
@@ -482,6 +486,206 @@ def test_outline_errors(viewer):
         OutlinePass(viewer.camera, depth_threshold=0)
     with pytest.raises(ValueError, match="normal_threshold"):
         OutlinePass(viewer.camera, normal_threshold=3)
+
+
+# --- Halo -------------------------------------------------------------------
+
+
+def _object_mask(viewer, erode=2):
+    """Pixels covered by an object, minus a margin along their edges.
+
+    Taken from the alpha channel of a transparent screenshot, which is 0
+    wherever there is only background. The margin keeps anti-aliased edge
+    pixels out, which a halo next to them legitimately bleeds into.
+
+    """
+    halo = viewer._halo_pass
+    if halo is not None:
+        halo.enabled = False
+    alpha = np.asarray(viewer.screenshot(filename=None, alpha=True))[..., 3] == 255
+    if halo is not None:
+        halo.enabled = True
+    for _ in range(erode):
+        alpha = (
+            alpha
+            & np.roll(alpha, 1, 0)
+            & np.roll(alpha, -1, 0)
+            & np.roll(alpha, 1, 1)
+            & np.roll(alpha, -1, 1)
+        )
+    return alpha
+
+
+@pytest.fixture()
+def sphere_viewer(viewer):
+    """A single pale sphere on white - the case halos are made for."""
+    viewer.set_bgcolor("w")
+    viewer.add_mesh(tm.creation.icosphere(subdivisions=3, radius=0.8), color="#ffbb78")
+    return viewer
+
+
+def test_set_halo(sphere_viewer):
+    before = _render(sphere_viewer)
+    sphere_viewer.set_halo(thickness=3)
+    after = _render(sphere_viewer)
+    assert sphere_viewer._halo_pass.thickness == 3
+
+    # A black halo on white must add dark pixels the plain render does not have
+    assert (after.max(axis=-1) < 40).sum() > (before.max(axis=-1) < 40).sum() + 100
+
+    sphere_viewer.set_halo(False)
+    assert not sphere_viewer._halo_pass.enabled
+    assert np.allclose(before, _render(sphere_viewer))
+
+
+def test_halo_spares_the_object(sphere_viewer):
+    """The halo grows outwards only: the object itself must be untouched."""
+    before = _render(sphere_viewer)
+    sphere_viewer.set_halo(thickness=4)
+    after = _render(sphere_viewer)
+    inside = _object_mask(sphere_viewer)
+    assert inside.sum() > 1000
+    assert np.abs(after[inside] - before[inside]).max() < 2
+
+    # ... whereas an outline does draw over the object's edge pixels
+    sphere_viewer.set_halo(False)
+    sphere_viewer.set_outline(thickness=4, normal_threshold=0)
+    outlined = _render(sphere_viewer)
+    assert np.abs(outlined[inside] - before[inside]).max() > 50
+
+
+def test_halo_debug_mode(sphere_viewer):
+    """In debug mode the image is the halo mask: white on black."""
+    sphere_viewer.set_halo(debug=True)
+    image = _render(sphere_viewer)
+    assert image.max() > 200  # there is a halo
+    assert (image.max(axis=-1) < 10).mean() > 0.5  # and mostly nothing
+    assert np.allclose(image[..., 0], image[..., 1])
+
+
+def test_halo_thickness(sphere_viewer):
+    """A thicker halo must cover more pixels."""
+    counts = []
+    for thickness in (1, 4):
+        sphere_viewer.set_halo(thickness=thickness, debug=True)
+        counts.append((_render(sphere_viewer).max(axis=-1) > 128).sum())
+    assert counts[1] > 2 * counts[0]
+
+
+def test_halo_softness(sphere_viewer):
+    """A soft halo fades out: fewer fully dark pixels, same reach."""
+    sphere_viewer.set_halo(thickness=6, debug=True)
+    hard = _render(sphere_viewer).max(axis=-1)
+    sphere_viewer.set_halo(thickness=6, softness=1, debug=True)
+    soft = _render(sphere_viewer).max(axis=-1)
+    assert (soft > 240).sum() < 0.5 * (hard > 240).sum()
+    assert (soft > 10).sum() == pytest.approx((hard > 10).sum(), rel=0.2)
+
+
+@pytest.mark.parametrize("behind", [-2.0, 2.0])
+def test_halo_on_objects_behind(viewer, behind):
+    """Overlaps take a halo on the object behind - unless switched off.
+
+    The box sits well clear of the sphere in depth, on either side of it:
+    where two objects merely intersect there is no step in depth, and
+    rightly no halo either.
+
+    """
+    viewer.set_bgcolor("w")
+    viewer.add_mesh(tm.creation.icosphere(subdivisions=3, radius=0.8), color="w")
+    box = tm.creation.box((1.0, 1.0, 1.0))
+    box.apply_translation([0.7, -0.4, behind])
+    viewer.add_mesh(box, color="w")
+
+    viewer.set_halo(thickness=3, debug=True)
+    inside = _object_mask(viewer)
+    on_objects = (_render(viewer)[inside].max(axis=-1) > 128).sum()
+    assert on_objects > 100
+
+    viewer.set_halo(thickness=3, background_only=True, debug=True)
+    assert (_render(viewer)[inside].max(axis=-1) > 128).sum() == 0
+
+
+def test_halo_auto_color(viewer):
+    """"auto" must take the color of the object casting the halo."""
+    viewer.set_bgcolor("w")
+    viewer.add_mesh(tm.creation.icosphere(subdivisions=3, radius=0.8), color="red")
+    viewer.set_halo(color="auto", thickness=4)
+    assert viewer._halo_pass.color == "auto"
+    outside = ~_object_mask(viewer, erode=0)
+
+    def halo_pixels():
+        """Dark pixels off the object, i.e. the halo."""
+        image = _render(viewer)
+        return image[(image.max(axis=-1) < 200) & outside]
+
+    halo = halo_pixels()
+    assert len(halo) > 100
+    # ... in a dark red rather than in black or grey
+    assert np.median(halo[:, 0] - halo[:, 1]) > 30
+
+    viewer.set_halo(color="#000", thickness=4)
+    halo = halo_pixels()
+    assert np.median(np.abs(halo[:, 0] - halo[:, 1])) < 5
+
+
+def test_halo_transparent_background(sphere_viewer):
+    """On a transparent screenshot the halo must bring its own coverage."""
+    covered = (np.asarray(sphere_viewer.screenshot(filename=None))[..., 3] > 0).sum()
+    sphere_viewer.set_halo(thickness=4)
+    image = np.asarray(sphere_viewer.screenshot(filename=None))
+    assert (image[..., 3] > 0).sum() > covered + 100
+
+    # ... and keep its color where it is semi-transparent: a half-transparent
+    # white halo is white at half coverage, not grey. N.B. without
+    # supersampling: pygfx's downsampling filter squares the alpha channel
+    # (see the end of its `ssaa.wgsl`), which is not the halo's doing.
+    sphere_viewer.set_halo(color="#fff8", thickness=4)
+    image = np.asarray(
+        sphere_viewer.screenshot(filename=None, supersample=1, pixel_ratio=1)
+    ).astype(int)
+    halo = image[(image[..., 3] > 120) & (image[..., 3] < 150)]
+    assert len(halo) > 100
+    assert np.median(halo[:, :3]) > 245
+
+
+def test_halo_is_round(viewer):
+    """A thick halo around a tiny object must be a disc, not a star."""
+    viewer.set_bgcolor("w")
+    for pos in ((-1, -1, 0), (1, 1, 0)):  # far apart: each ~1 px on screen
+        dot = tm.creation.icosphere(subdivisions=2, radius=0.015)
+        dot.apply_translation(pos)
+        viewer.add_mesh(dot, color="k")
+    viewer.set_view("XY")
+    viewer.set_halo(thickness=6, debug=True)
+    mask = np.asarray(
+        viewer.screenshot(filename=None, alpha=False, pixel_ratio=1, supersample=1)
+    )[..., 0] > 128
+    # Two discs of radius ~6.5 px cover ~2 * pi * 6.5**2 = ~265 px; the
+    # 8-pointed star an axis-and-diagonals search draws covers ~100
+    assert mask.sum() > 200
+
+
+@pytest.mark.parametrize("camera", ["ortho", "perspective"])
+def test_halo_cameras(camera):
+    """Both camera types must produce halos (they scale differently)."""
+    v = oc.Viewer(offscreen=True, size=(200, 200), camera=camera)
+    v.add_mesh(tm.creation.icosphere(subdivisions=3), color="w")
+    v.set_halo(debug=True)
+    assert (_render(v).max(axis=-1) > 128).sum() > 50
+    v.close()
+
+
+def test_halo_errors(viewer):
+    with pytest.raises(ValueError, match="thickness"):
+        HaloPass(viewer.camera, thickness=0)
+    with pytest.raises(ValueError, match="softness"):
+        HaloPass(viewer.camera, softness=2)
+    with pytest.raises(ValueError, match="depth_threshold"):
+        HaloPass(viewer.camera, depth_threshold=0)
+    # Thicker than the shader's search radius is capped, with a warning
+    with pytest.warns(UserWarning, match="capped"):
+        assert HaloPass(viewer.camera, thickness=100).thickness == 16
 
 
 # --- Matcap -----------------------------------------------------------------
@@ -696,11 +900,13 @@ def test_effect_pass_order(viewer):
     viewer.set_tonemapping("aces")
     viewer.set_depth_of_field(focus=5)
     viewer.set_outline()
+    viewer.set_halo()
     viewer.set_ambient_occlusion()
 
     names = [type(p).__name__ for p in viewer.renderer.effect_passes]
     order = [
         "AmbientOcclusionPass",
+        "HaloPass",
         "OutlinePass",
         "DepthOfFieldPass",
         "ToneMappingPass",
@@ -727,6 +933,12 @@ def test_add_effect_route(viewer):
     assert viewer._outline_pass is None
     viewer.add_effect("tonemap", disable=True)
     assert viewer._tonemap_pass is None
+
+    viewer.add_effect("halo", thickness=3, color="auto")
+    assert viewer._halo_pass.thickness == 3
+    assert viewer._halo_pass.color == "auto"
+    viewer.add_effect("halo", disable=True)
+    assert viewer._halo_pass is None
 
 
 # --- GUI --------------------------------------------------------------------
@@ -775,6 +987,53 @@ def test_outline_gui(controls, scene_viewer):
     assert not scene_viewer._outline_pass.enabled
 
 
+def test_halo_gui(controls, scene_viewer):
+    controls.halo_checkbox.setChecked(True)
+    assert scene_viewer._halo_pass.enabled
+    assert controls.halo_opacity_slider.isEnabled()
+
+    slider = controls.halo_thickness_slider
+    slider.setValue(round(4 / slider._step))
+    assert scene_viewer._halo_pass.thickness == 4
+
+    slider = controls.halo_softness_slider
+    slider.setValue(round(0.5 / slider._step))
+    assert scene_viewer._halo_pass.softness == pytest.approx(0.5)
+
+    controls.halo_background_checkbox.setChecked(True)
+    assert scene_viewer._halo_pass.background_only
+
+    controls.halo_color_dropdown.setCurrentIndex(1)  # white
+    assert scene_viewer._halo_pass.color.hex.lower() == "#ffffff"
+
+    # "auto" has no opacity of its own
+    controls.halo_color_dropdown.setCurrentIndex(3)
+    assert scene_viewer._halo_pass.color == "auto"
+    assert not controls.halo_opacity_slider.isEnabled()
+
+    controls.halo_checkbox.setChecked(False)
+    assert not scene_viewer._halo_pass.enabled
+
+
+def test_halo_gui_keeps_api_settings(scene_viewer):
+    """Settings the panel cannot show must survive changes made in it."""
+    QtWidgets = pytest.importorskip("PySide6.QtWidgets", exc_type=ImportError)
+    QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+
+    from octarine.controls import Controls
+
+    scene_viewer.set_halo(color="red", thickness=12, depth_threshold=0.1)
+    controls = Controls(scene_viewer)
+    assert controls.halo_color_dropdown.currentText() == "Custom"
+
+    controls.halo_background_checkbox.setChecked(True)
+    halo = scene_viewer._halo_pass
+    assert halo.background_only
+    assert halo.color.hex.lower() == "#ff0000"
+    assert halo.thickness == pytest.approx(12)
+    assert halo.depth_threshold == pytest.approx(0.1)
+
+
 def test_matcap_gui(controls, scene_viewer):
     controls.matcap_checkbox.setChecked(True)
     assert isinstance(scene_viewer.objects["sphere"][0].material, MatcapMeshMaterial)
@@ -812,6 +1071,7 @@ def test_gui_reflects_api_state(scene_viewer):
 
     scene_viewer.set_environment("neon")
     scene_viewer.set_outline(thickness=2)
+    scene_viewer.set_halo(color="auto", thickness=3, softness=0.5)
     scene_viewer.set_matcap("gold")
     scene_viewer.set_tonemapping("filmic", exposure=2.0)
 
@@ -820,6 +1080,13 @@ def test_gui_reflects_api_state(scene_viewer):
     assert controls.env_dropdown.currentText() == "Neon"
     assert controls.outline_checkbox.isChecked()
     assert controls.outline_thickness_slider.value() == 2
+    assert controls.halo_checkbox.isChecked()
+    assert controls.halo_color_dropdown.currentText() == "Object color"
+    slider = controls.halo_thickness_slider
+    assert slider.value() * slider._step == pytest.approx(3)
+    assert controls.halo_softness_slider.value() * controls.halo_softness_slider._step == (
+        pytest.approx(0.5)
+    )
     assert controls.matcap_checkbox.isChecked()
     assert controls.matcap_dropdown.currentText() == "Gold"
     assert controls.tonemap_checkbox.isChecked()

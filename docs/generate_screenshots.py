@@ -145,6 +145,20 @@ if __name__ == "__main__":
     finalize(grab(v), window, "outline", "effects_outline")
     v.close()
 
+    # Halo: made for light backgrounds (e.g. figures for print), so these
+    # three are on white - plain, black halo, and halo in the objects' colors
+    for name, text, kwargs in [
+        ("effects_halo_before", "white background", None),
+        ("effects_halo", "halo", {}),
+        ("effects_halo_auto", 'halo, color="auto"', {"color": "auto"}),
+    ]:
+        v = make_scene()
+        v.set_bgcolor("w")
+        if kwargs is not None:
+            v.set_halo(thickness=3, **kwargs)
+        finalize(grab(v), window, text, name)
+        v.close()
+
     # Environment lighting: one tile per preset, plus the baseline. The
     # environment is shown as the background so that the lighting and the
     # backdrop agree, and tone mapped so the highlights do not just clip.

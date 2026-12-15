@@ -79,23 +79,35 @@ def test_screenshot_supersampling_antialiases(scene_viewer):
     assert error(4) < 0.75 * error(2)
 
 
-def test_screenshot_scales_pixel_effects(scene_viewer):
+@pytest.mark.parametrize("effect", ["outline", "halo"])
+def test_screenshot_scales_pixel_effects(scene_viewer, effect):
     """Effects sized in pixels must come out the same size in the image.
 
     Rendering the frame at N times the output resolution would otherwise
     shrink e.g. a one-pixel outline to 1/N of a pixel.
 
     """
-    scene_viewer.set_outline(True, thickness=2)
+    scene_viewer.set_bgcolor("w")
+    toggle = getattr(scene_viewer, f"set_{effect}")
 
-    def ink(img):
-        """How much darker than the background the image's dark pixels are."""
-        return (img[..., :3].astype(float).mean(-1) < 40).sum()
+    def ink(supersample):
+        """How much darkness the effect adds to the image.
 
-    plain = ink(_shot(scene_viewer, pixel_ratio=1, supersample=1, alpha=False))
+        Summed over all pixels rather than counted above some cut-off: how
+        a thin line's anti-aliased edges fall on either side of a cut-off
+        depends on where it lands on the pixel grid, not on its width.
+        """
+        darkness = []
+        for enabled in (False, True):
+            toggle(enabled, thickness=2) if enabled else toggle(False)
+            img = _shot(scene_viewer, pixel_ratio=1, supersample=supersample, alpha=False)
+            darkness.append((255 - img[..., :3].astype(float).mean(-1)).sum() / 255)
+        return darkness[1] - darkness[0]
+
+    plain = ink(1)
+    assert plain > 100
     for supersample in (2, 4):
-        img = _shot(scene_viewer, pixel_ratio=1, supersample=supersample, alpha=False)
-        assert ink(img) == pytest.approx(plain, rel=0.2)
+        assert ink(supersample) == pytest.approx(plain, rel=0.2)
 
 
 def test_screenshot_alpha(scene_viewer):

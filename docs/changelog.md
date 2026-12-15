@@ -4,6 +4,22 @@ This is a selection of features added, changes made and bugs fixed with each ver
 For a full list of changes please see the [commits history](https://github.com/schlegelp/octarine/commits/main)
 on the Github repository.
 
+## Unreleased { data-toc-label="Unreleased" }
+
+#### Additions
+- new [`Viewer.set_halo`][octarine.Viewer.set_halo] method (also available as
+  `add_effect("halo")` and in the control panel): paints a band of color behind objects - on
+  the background and on whatever they pass in front of - without drawing over the objects
+  themselves. Unlike an outline it leaves thin objects such as neurons their full color, which
+  makes pale objects readable on a white background, e.g. in figures for print. With
+  `color="auto"` each object gets a halo in a darker shade of its own color
+  (see [Halos](effects.md#halos))
+
+#### Changes
+- `add_effect` now switches an existing effect back on when it is called with new parameters,
+  for every effect - previously only ambient occlusion was, so e.g. `set_outline(False)`
+  followed by `add_effect("outline", thickness=3)` left the outline invisible
+
 ## Version `0.9.0` { data-toc-label="0.9.0" }
 _Date: 21/11/26_
 
